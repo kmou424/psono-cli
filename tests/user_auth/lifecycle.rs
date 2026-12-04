@@ -213,6 +213,21 @@ fn share_create_excludes_deleted_items_and_folders_from_payload_and_migrations()
     assert_share_creation(incoming, folder);
 }
 
+#[test]
+fn share_create_rebases_nested_share_paths_to_the_new_share_root() {
+    let mut folder = team_folder();
+    let key = hex::encode(SHARE_KEY);
+    folder["folders"][0]["id"] = json!("nested-folder");
+    folder["folders"][0]["folders"] = json!([
+        {"id":"nested-mount","name":"Nested share","share_id":"nested","share_secret_key":key}
+    ]);
+    let mut expected = folder.clone();
+    expected["share_index"] = json!({
+        "nested":{"secret_key":key,"paths":[["nested-folder","nested-mount"]]}
+    });
+    assert_share_creation(folder, expected);
+}
+
 fn assert_share_creation(folder: Value, mut expected_payload: Value) {
     let dir = tempfile::tempdir().unwrap();
     let initial = json!({"folders":[folder],"keep":true});
@@ -250,9 +265,14 @@ fn assert_share_creation(folder: Value, mut expected_payload: Value) {
                     migrations == ["first-link", "second-link"] && body["datastore_id"] == "store"
                 );
                 let store = open_json(&OWNER.store, &body, "data", "data_nonce");
+                let key = hex::encode(share_key.unwrap());
                 assert!(
                     store
-                        == json!({"folders":[{"id":"folder-link","name":"Team","share_id":"new-share","share_secret_key":hex::encode(share_key.unwrap())}],"keep":true})
+                        == json!({
+                            "folders":[{"id":"folder-link","name":"Team","share_id":"new-share","share_secret_key":key}],
+                            "share_index":{"new-share":{"secret_key":key,"paths":[["folder-link"]]}},
+                            "keep":true
+                        })
                 );
                 json!({})
             }
@@ -339,6 +359,73 @@ fn share_accept_retries_mount_after_server_acceptance_without_duplicating_it() {
         dir.path(),
         &bundle,
         &["share", "accept", "reader-right", "--mount", "Other Name"],
+    ));
+    worker.join().unwrap();
+}
+
+#[test]
+fn saving_a_share_tree_removes_index_paths_for_deleted_subtrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = hex::encode(SHARE_KEY);
+    let store = json!({"folders":[{
+        "id":"outer-mount","name":"Shared","share_id":"shared","share_secret_key":key
+    }]});
+    let mut share = json!({
+        "folders":[{
+            "id":"parent","name":"Parent","folders":[{
+                "id":"nested-mount","name":"Nested","share_id":"nested","share_secret_key":key
+            }]
+        }],
+        "share_index":{"stale":{}}
+    });
+    let mut saves = 0;
+    let (url, worker) = mock_server(14, move |line, headers, body| {
+        if line == LOGIN {
+            return (200, OWNER.login(&body));
+        }
+        let body = OWNER.request(headers, &body);
+        let reply = match line {
+            STORES => stores(),
+            STORE => OWNER.store(&store),
+            "GET /server/share/shared/ HTTP/1.1" => wrap(
+                &SHARE_KEY,
+                &serde_json::to_vec(&share).unwrap(),
+                "data",
+                "data_nonce",
+            ),
+            "GET /server/share/nested/ HTTP/1.1" => wrap(&SHARE_KEY, b"{}", "data", "data_nonce"),
+            "PUT /server/share/ HTTP/1.1" => {
+                assert!(body["share_id"] == "shared");
+                share = open_json(&SHARE_KEY, &body, "data", "data_nonce");
+                saves += 1;
+                if saves == 1 {
+                    assert!(share["folders"][0]["name"] == "Renamed");
+                    assert!(
+                        share["share_index"]
+                            == json!({
+                                "nested":{"secret_key":key,"paths":[["parent","nested-mount"]]}
+                            })
+                    );
+                } else {
+                    assert!(saves == 2 && share["folders"][0]["deleted"] == true);
+                    assert!(share.get("share_index").is_none());
+                }
+                json!({})
+            }
+            _ => panic!("unexpected share tree route"),
+        };
+        response(OWNER, reply)
+    });
+    let credentials = OWNER.credentials(&url);
+    success(command(
+        dir.path(),
+        &credentials,
+        &["folder", "rename", "Shared/Parent", "Renamed"],
+    ));
+    success(command(
+        dir.path(),
+        &credentials,
+        &["folder", "delete", "Shared/Renamed", "--recursive"],
     ));
     worker.join().unwrap();
 }
@@ -539,6 +626,11 @@ fn two_users_grant_accept_list_and_revoke_read_only_share() {
                         && mount["share_id"] == "shared"
                 );
                 assert!(mount["share_secret_key"] == hex::encode(SHARE_KEY));
+                assert!(
+                    reader_store["share_index"] == json!({
+                        "shared":{"secret_key":hex::encode(SHARE_KEY),"paths":[[mount["id"]]]}
+                    })
+                );
                 json!({})
             }
             "GET /server/share/shared/ HTTP/1.1" => {
