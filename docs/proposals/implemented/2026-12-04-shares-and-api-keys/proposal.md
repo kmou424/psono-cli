@@ -40,7 +40,11 @@ Add complete `share` and `api-key` subcommand families implementing Psono's end-
 
 ## Checklist
 
-- [ ] Wave 1: Add Psono `share` and `share/right` client methods and asymmetric share-key encryption/decryption helpers.
-- [ ] Wave 1: Add `api-key` and `api-key-secret` client methods and local keypair generation.
-- [ ] Wave 2: Implement `share` (`list`, `create`, `grant`, `accept`, `decline`, `revoke`) and `api-key` (`list`, `create`, `delete`, `secret`) subcommands.
-- [ ] Wave 3: Add two-user mock HTTP integration tests for full share grant/accept and API key lifecycle, and update docs.
+- [x] Wave 1: Add Psono `share` and `share/right` client methods and asymmetric share-key encryption/decryption helpers.
+- [x] Wave 1: Add `api-key` and `api-key-secret` client methods and local keypair generation.
+- [x] Wave 2: Implement `share` (`list`, `create`, `grant`, `accept`, `decline`, `revoke`) and `api-key` (`list`, `create`, `delete`, `secret`) subcommands.
+- [x] Wave 3: Add two-user mock HTTP integration tests for full share grant/accept and API key lifecycle, and update docs.
+
+## Result
+
+Shipped in commit `66626a8`. Implemented full end-to-end encrypted share management (`src/share.rs`, including link migration and partial-failure reporting) and API key + secret binding lifecycle (`src/api_key.rs`). Verified with `just fmt-check`, `just lint`, and `cargo test` (41 passed: 30 unit + 11 integration).
