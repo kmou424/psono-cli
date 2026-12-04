@@ -1,6 +1,6 @@
 [package]
 name = "psono-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Manage Psono vault entries and generate passwords and TOTP codes"
 license = "MIT"
