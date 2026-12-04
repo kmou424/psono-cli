@@ -13,6 +13,8 @@ use serde_json::json;
 use super::*;
 use crate::cli::Cli;
 
+mod vault;
+
 #[test]
 fn signed_login_to_shared_secret() {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();

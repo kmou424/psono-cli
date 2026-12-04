@@ -1,8 +1,8 @@
 # psono-cli
 
-A read-only vault CLI for Psono accounts and API keys. List and search entries
-across folders and shares, read individual fields or complete entries, and
-generate RFC 6238 one-time passwords. Secrets are decrypted locally.
+A vault CLI for Psono accounts and API keys. Read and manage entries across
+folders and shares, and generate passwords or RFC 6238 one-time codes. Secrets
+are encrypted and decrypted locally.
 
 ## Installation
 
@@ -50,7 +50,7 @@ configuration paths, precedence, and session storage limits.
 
 ## Stateless API keys
 
-Create a Psono API key and give it access to the entries you want to read. Set
+Create a Psono API key and grant the access needed for your commands. Set
 `PSONO_SERVER_URL` to the Psono API base URL, for example
 `https://psono.example.com/server`. Set `PSONO_API_KEY_ID`,
 `PSONO_API_KEY_PRIVATE_KEY`, and `PSONO_API_KEY_SECRET_KEY` from the API key.
@@ -85,9 +85,11 @@ apply unless `--no-proxy` or `PSONO_NO_PROXY=1` is set.
 
 ```sh
 psono-cli list --folder 'Team/Services' --json
+psono-cli tree --folder 'Team' --depth 2
 psono-cli search 'example.com'
 psono-cli get 'Example Account' --field username
 psono-cli get '<secret ID>' --field json
+psono-cli get 'Build Variables' -f env:BUILD_MODE
 psono-cli bearer 'Example Account'
 psono-cli totp 'Example Account'
 ```
@@ -95,9 +97,35 @@ psono-cli totp 'Example Account'
 `list` filters by folder path prefix. `search` matches a case-insensitive substring
 in names, URL filters, or folder paths. Use a secret ID to disambiguate entries
 with the same name. `get` defaults to `password` and also accepts `username`,
-`url`, `notes`, `totp` (raw secret or URI), and `json` (full decrypted entry).
+`url`, `notes`, `totp` (raw secret or URI), `public_key`, `private_key`,
+`env:<KEY>`, and `json`. Passkey reads expose metadata only.
 `totp` prints the current code from a Base32 secret or `otpauth://totp/` URI.
 Treat the output of `get`, `bearer`, and `totp` as sensitive.
+
+### Manage the vault
+
+```sh
+psono-cli generate --length 32 --symbols --no-ambiguous
+psono-cli folder create 'Team/Services'
+psono-cli create website_password --name 'Example Account' \
+  --folder 'Team/Services' --url https://example.com --generate
+psono-cli edit 'Example Account' --generate
+psono-cli create environment_variables --name 'Build Variables' --from-json variables.json
+psono-cli move 'Example Account' --to 'Team'
+psono-cli delete 'Example Account'
+psono-cli restore '<secret ID>'
+psono-cli folder rename 'Team/Services' 'Applications'
+```
+
+Writes require write access to the affected datastore or share. Use
+`--from-json <path>` or `--from-json -` (stdin) to avoid putting entry values in
+process arguments. For environment variables, use an `env` array containing
+`{"key": "...", "value": "..."}` objects. Credit card fields such as `number`,
+`name` (cardholder), `cvc`, `valid_through`, and `pin` are JSON strings.
+
+`delete --permanent` removes the entry's link. Folder moves stay within one
+datastore or share. `folder delete --recursive` hides a non-empty subtree
+without permanently deleting its entry links.
 
 ## Development
 

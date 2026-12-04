@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use serde::Serialize;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
@@ -14,10 +14,13 @@ use crate::{
     auth,
     client::{Client, http_client},
     config, datastore,
+    entry::{self, Field, Kind, Patch},
     error::Error,
+    generate,
     profiles::{self, ProfileConfig, Profiles},
     session::{Session, Store},
     totp::Totp,
+    vault::Vault,
 };
 
 #[derive(Parser)]
@@ -41,7 +44,7 @@ pub struct Cli {
     command: Command,
 }
 
-fn secret(value: &str) -> Result<Zeroizing<String>, std::convert::Infallible> {
+pub fn secret(value: &str) -> Result<Zeroizing<String>, std::convert::Infallible> {
     Ok(Zeroizing::new(value.to_owned()))
 }
 
@@ -63,9 +66,60 @@ enum Command {
     /// Print a field from the entry matching a name or secret ID.
     Get {
         target: String,
-        #[arg(short, long, value_enum, default_value = "password")]
+        #[arg(short, long, default_value = "password")]
         field: Field,
     },
+    /// Display folders, share roots, and item counts.
+    Tree {
+        #[arg(long)]
+        folder: Option<String>,
+        #[arg(long)]
+        depth: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate random passwords without connecting to the server.
+    Generate(generate::Options),
+    /// Create an entry.
+    Create {
+        #[arg(value_enum)]
+        kind: Kind,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "/")]
+        folder: String,
+        #[command(flatten)]
+        patch: Patch,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change fields on an existing entry.
+    Edit {
+        target: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        patch: Patch,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Move an entry into a folder.
+    Move {
+        target: String,
+        #[arg(long)]
+        to: String,
+    },
+    /// Trash an entry or permanently remove its link.
+    Delete {
+        target: String,
+        #[arg(long)]
+        permanent: bool,
+    },
+    /// Restore a trashed entry.
+    Restore { target: String },
+    /// Manage vault folders.
+    #[command(subcommand)]
+    Folder(FolderCommand),
     /// Print the password prefixed with "Bearer ".
     Bearer { target: String },
     /// Generate a time-based one-time password for an entry.
@@ -98,6 +152,27 @@ enum Command {
     Whoami {
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FolderCommand {
+    Create {
+        path: String,
+    },
+    Rename {
+        path: String,
+        new_name: String,
+    },
+    Move {
+        path: String,
+        #[arg(long)]
+        to: String,
+    },
+    Delete {
+        path: String,
+        #[arg(long)]
+        recursive: bool,
     },
 }
 
@@ -141,16 +216,6 @@ enum ServerCommand {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-pub enum Field {
-    Password,
-    Username,
-    Url,
-    Notes,
-    Totp,
-    Json,
-}
-
 impl Cli {
     pub fn run(self, mut out: impl Write) -> anyhow::Result<()> {
         let auth = AuthInputs {
@@ -166,6 +231,11 @@ impl Cli {
         };
         let stateless = auth.inputs.has_api_key(auth.credentials_stdin);
         match self.command {
+            Command::Generate(options) => {
+                for _ in 0..options.count {
+                    writeln!(out, "{}", *options.password()?)?;
+                }
+            }
             Command::Config(command) => command.run(auth.profile, &mut out)?,
             Command::Server(command) => command.run(&auth, stateless, &mut out)?,
             Command::Login {
@@ -263,6 +333,13 @@ impl Cli {
                 }
             }
             command => {
+                if let Command::Create { patch, .. } | Command::Edit { patch, .. } = &command {
+                    ensure!(
+                        !auth.credentials_stdin
+                            || patch.from_json.as_deref() != Some(std::path::Path::new("-")),
+                        "--credentials-stdin and --from-json - cannot share stdin"
+                    );
+                }
                 let client = if stateless {
                     Client::login(auth.api_key()?)?
                 } else {
@@ -497,20 +574,26 @@ fn write_status(mut out: impl Write, status: &Status<'_>, json: bool) -> anyhow:
 
 impl Command {
     fn run_vault(self, client: &Client, mut out: impl Write) -> anyhow::Result<()> {
-        let entries = client.entries()?;
         match self {
             Command::List { folder, json } => {
                 let prefix = folder
                     .as_deref()
                     .unwrap_or_default()
                     .trim_start_matches('/');
-                write_entries(
-                    &mut out,
-                    entries.iter().filter(|entry| entry.in_folder(prefix)),
-                    json,
-                )?;
+                let mut entries: Vec<_> = client
+                    .entries()?
+                    .into_iter()
+                    .filter(|entry| entry.in_folder(prefix))
+                    .collect();
+                for entry in &mut entries {
+                    if entry.kind == "passkey" {
+                        entry.metadata = client.secret(entry)?;
+                    }
+                }
+                write_entries(&mut out, entries.iter(), json)?;
             }
             Command::Search { query, json } => {
+                let entries = client.entries()?;
                 let query = query.to_lowercase();
                 write_entries(
                     &mut out,
@@ -519,24 +602,86 @@ impl Command {
                 )?;
             }
             Command::Get { target, field } => {
+                let entries = client.entries()?;
                 let data = client.secret(datastore::resolve(&entries, &target)?)?;
                 if matches!(field, Field::Json) {
                     write_json(&mut out, &data)?;
                 } else {
-                    writeln!(out, "{}", datastore::field(&data, field)?)?;
+                    writeln!(out, "{}", entry::field(&data, field)?)?;
                 }
             }
             Command::Bearer { target } => {
+                let entries = client.entries()?;
                 let data = client.secret(datastore::resolve(&entries, &target)?)?;
-                writeln!(out, "Bearer {}", datastore::field(&data, Field::Password)?)?;
+                writeln!(out, "Bearer {}", entry::field(&data, Field::Password)?)?;
             }
             Command::Totp { target } => {
+                let entries = client.entries()?;
                 let data = client.secret(datastore::resolve(&entries, &target)?)?;
                 writeln!(
                     out,
                     "{}",
-                    Totp::parse(datastore::field(&data, Field::Totp)?)?.now()?
+                    Totp::parse(entry::field(&data, Field::Totp)?)?.now()?
                 )?;
+            }
+            Command::Tree {
+                folder,
+                depth,
+                json,
+            } => {
+                let roots = Vault::load(client)?.view(folder.as_deref(), depth);
+                if json {
+                    write_json(&mut out, &roots)?;
+                } else {
+                    for root in roots {
+                        root.render(&mut out)?;
+                    }
+                }
+            }
+            Command::Create {
+                kind,
+                name,
+                folder,
+                patch,
+                json,
+            } => {
+                let change = Vault::load(client)?.create(kind, &name, &folder, patch)?;
+                if json {
+                    write_json(&mut out, &change)?;
+                } else {
+                    writeln!(out, "Created {}", change.secret_id.escape_debug())?;
+                }
+            }
+            Command::Edit {
+                target,
+                name,
+                patch,
+                json,
+            } => {
+                let change = Vault::load(client)?.edit(&target, name.as_deref(), patch)?;
+                if json {
+                    write_json(&mut out, &change)?;
+                } else {
+                    writeln!(out, "Updated {}", change.secret_id.escape_debug())?;
+                }
+            }
+            Command::Move { target, to } => Vault::load(client)?.move_item(&target, &to)?,
+            Command::Delete { target, permanent } => {
+                Vault::load(client)?.delete(&target, permanent)?
+            }
+            Command::Restore { target } => Vault::load(client)?.restore(&target)?,
+            Command::Folder(command) => {
+                let mut vault = Vault::load(client)?;
+                match command {
+                    FolderCommand::Create { path } => vault.create_folder(&path)?,
+                    FolderCommand::Rename { path, new_name } => {
+                        vault.rename_folder(&path, &new_name)?
+                    }
+                    FolderCommand::Move { path, to } => vault.move_folder(&path, &to)?,
+                    FolderCommand::Delete { path, recursive } => {
+                        vault.delete_folder(&path, recursive)?
+                    }
+                }
             }
             _ => unreachable!(),
         }
@@ -559,7 +704,7 @@ fn write_entries<'a>(
         write_json(out, &entries.collect::<Vec<_>>())?;
     } else {
         for entry in entries {
-            writeln!(
+            write!(
                 out,
                 "{}\t{}\t/{}\t{}",
                 entry.name.escape_debug(),
@@ -567,6 +712,10 @@ fn write_entries<'a>(
                 entry.path.escape_debug(),
                 entry.kind.escape_debug()
             )?;
+            if !entry.metadata.is_empty() {
+                write!(out, "\t{}", serde_json::to_string(&entry.metadata)?)?;
+            }
+            writeln!(out)?;
         }
     }
     Ok(())

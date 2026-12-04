@@ -3,14 +3,14 @@ use std::time::Duration;
 use crypto_box::{PublicKey, SalsaBox, SecretKey};
 use rand_core::OsRng;
 use reqwest::{
-    Method, Url,
+    Method, StatusCode, Url,
     blocking::{Client as HttpClient, RequestBuilder, Response},
     header::HeaderValue,
     redirect::Policy,
 };
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Value, json};
 use time::{OffsetDateTime, macros::format_description};
 use zeroize::Zeroizing;
 
@@ -66,6 +66,23 @@ pub struct Client {
     authorization: HeaderValue,
     session_key: Key,
     pub user_key: Key,
+}
+
+pub enum Parent<'a> {
+    Datastore(&'a str),
+    Share(&'a str),
+}
+
+impl Parent<'_> {
+    fn attach(&self, body: &mut Value, moving: bool) {
+        let (field, id) = match (moving, self) {
+            (false, Self::Datastore(id)) => ("parent_datastore_id", id),
+            (false, Self::Share(id)) => ("parent_share_id", id),
+            (true, Self::Datastore(id)) => ("new_parent_datastore_id", id),
+            (true, Self::Share(id)) => ("new_parent_share_id", id),
+        };
+        body[field] = json!(id);
+    }
 }
 
 impl Client {
@@ -144,6 +161,115 @@ impl Client {
             operation,
         )?;
         decode_response(response, &self.session_key, operation)
+    }
+
+    pub fn create_secret(
+        &self,
+        data: Encrypted,
+        link: &str,
+        parent: Parent,
+    ) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct Created {
+            secret_id: String,
+        }
+        let mut body = json!({"data": data.text, "data_nonce": data.nonce, "link_id": link});
+        parent.attach(&mut body, false);
+        let created: Created = self.write(Method::PUT, &["secret"], &body, "create secret")?;
+        Ok(created.secret_id)
+    }
+
+    pub fn update_secret(&self, id: &str, data: Encrypted) -> Result<(), Error> {
+        self.write_empty(
+            Method::POST,
+            &["secret"],
+            &json!({
+                "secret_id": id, "data": data.text, "data_nonce": data.nonce
+            }),
+            "update secret",
+        )
+    }
+
+    pub fn move_link(&self, link: &str, parent: Parent) -> Result<(), Error> {
+        let mut body = json!({"link_id": link});
+        parent.attach(&mut body, true);
+        self.write_empty(Method::POST, &["secret", "link"], &body, "move secret link")
+    }
+
+    pub fn delete_link(&self, link: &str) -> Result<(), Error> {
+        self.write_empty(
+            Method::DELETE,
+            &["secret", "link"],
+            &json!({"link_id": link}),
+            "delete secret link",
+        )
+    }
+
+    pub fn save_tree(&self, parent: Parent, data: Encrypted) -> Result<(), Error> {
+        let mut body = json!({"data": data.text, "data_nonce": data.nonce});
+        let (method, endpoint, operation) = match parent {
+            Parent::Datastore(id) => {
+                body["datastore_id"] = json!(id);
+                (Method::POST, "datastore", "save datastore")
+            }
+            Parent::Share(id) => {
+                body["share_id"] = json!(id);
+                (Method::PUT, "share", "save share")
+            }
+        };
+        self.write_empty(method, &[endpoint], &body, operation)
+    }
+
+    fn write_empty(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: &Value,
+        operation: &'static str,
+    ) -> Result<(), Error> {
+        self.write::<Value>(method, segments, body, operation)
+            .map(|_| ())
+    }
+
+    fn write<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: &Value,
+        operation: &'static str,
+    ) -> Result<T, Error> {
+        let payload =
+            Zeroizing::new(serde_json::to_vec(body).map_err(|_| Error::Invalid(operation))?);
+        let encrypted = crypto::encrypt(&self.session_key, &payload)?;
+        let response = send(
+            self.http
+                .request(method, endpoint(&self.base, segments)?)
+                .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+                .header("Authorization-Validator", self.validator()?)
+                .json(&encrypted),
+            operation,
+        )
+        .map_err(|error| match error {
+            Error::Http(_, status @ (StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN)) => {
+                Error::WriteRejected(operation, status)
+            }
+            other => other,
+        })?;
+        if response.status() == StatusCode::NO_CONTENT {
+            return crypto::json(b"null", operation);
+        }
+        let bytes = response.bytes().map_err(|_| Error::Request(operation))?;
+        if bytes.is_empty() {
+            return crypto::json(b"null", operation);
+        }
+        let envelope: Encrypted = crypto::json(&bytes, operation)?;
+        let plaintext = crypto::decrypt(
+            &self.session_key,
+            &envelope.text,
+            &envelope.nonce,
+            operation,
+        )?;
+        crypto::json(&plaintext, operation)
     }
 
     fn validator(&self) -> Result<HeaderValue, Error> {

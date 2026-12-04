@@ -1,13 +1,12 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::{
-    cli::Field,
     client::Client,
-    crypto::{self, Key},
+    crypto::{self, Encrypted, Key},
+    entry::Data,
     error::Error,
 };
 
@@ -51,39 +50,57 @@ impl StoredData {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
-struct Tree {
-    items: Vec<Item>,
-    folders: Vec<Folder>,
-}
-
-#[derive(Deserialize)]
-struct Folder {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    deleted: bool,
-    share_id: Option<String>,
-    #[serde(default, deserialize_with = "crate::config::secret")]
-    share_secret_key: Option<Zeroizing<String>>,
+pub struct Tree {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<Item>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<Folder>,
     #[serde(flatten)]
-    tree: Tree,
+    pub extra: Data,
 }
 
-#[derive(Deserialize)]
-struct Item {
-    #[serde(default)]
-    name: String,
-    secret_id: Option<String>,
-    #[serde(default, deserialize_with = "crate::config::secret")]
-    secret_key: Option<Zeroizing<String>>,
-    #[serde(default)]
-    urlfilter: String,
-    #[serde(default, rename = "type")]
-    kind: String,
-    #[serde(default)]
-    deleted: bool,
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Folder {
+    pub name: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::config::secret"
+    )]
+    pub share_secret_key: Option<Zeroizing<String>>,
+    #[serde(flatten)]
+    pub tree: Tree,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Item {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::config::secret"
+    )]
+    pub secret_key: Option<Zeroizing<String>>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub urlfilter: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub deleted: bool,
+    #[serde(flatten)]
+    pub extra: Data,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !flag
 }
 
 #[derive(Serialize)]
@@ -94,6 +111,8 @@ pub struct Entry {
     pub kind: String,
     pub path: String,
     pub urlfilter: String,
+    #[serde(skip_serializing_if = "Data::is_empty")]
+    pub metadata: Data,
     #[serde(skip)]
     key: Zeroizing<String>,
 }
@@ -111,7 +130,7 @@ impl Entry {
 }
 
 impl Client {
-    pub fn entries(&self) -> Result<Vec<Entry>, Error> {
+    pub fn default_datastore(&self) -> Result<(String, Key, Tree), Error> {
         let summaries: Summaries = self.get(&["datastore"], "datastore list")?;
         let summaries = match summaries {
             Summaries::List(list) | Summaries::Wrapped { datastores: list } => list,
@@ -120,7 +139,12 @@ impl Client {
             .iter()
             .find(|store| store.kind == "password" && store.is_default)
             .ok_or(Error::NoDatastore)?;
-        let datastore: StoredDatastore = self.get(&["datastore", &default.id], "datastore")?;
+        let (key, tree) = self.datastore_tree(&default.id)?;
+        Ok((default.id.clone(), key, tree))
+    }
+
+    pub fn datastore_tree(&self, id: &str) -> Result<(Key, Tree), Error> {
+        let datastore: StoredDatastore = self.get(&["datastore", id], "datastore")?;
         let key = crypto::decrypt(
             &self.user_key,
             &datastore.secret_key,
@@ -129,18 +153,38 @@ impl Client {
         )?;
         let key = crypto::key_from_plaintext(&key, "datastore secret key")?;
         let tree = datastore.tree.open(&key, "datastore data")?;
-        Walker::new(|id: &str, key: &Key| {
-            let share: StoredData = self.get(&["share", id], "share")?;
-            share.open(key, "share data")
-        })
-        .collect(tree)
+        Ok((key, tree))
     }
 
-    pub fn secret(&self, entry: &Entry) -> Result<serde_json::Map<String, Value>, Error> {
-        let key = crypto::key(&entry.key, "entry secret key")?;
-        let data: StoredData = self.get(&["secret", &entry.secret_id], "secret")?;
+    pub fn share_tree(&self, id: &str, key: &Key) -> Result<Tree, Error> {
+        let share: StoredData = self.get(&["share", id], "share")?;
+        share.open(key, "share data")
+    }
+
+    pub fn entries(&self) -> Result<Vec<Entry>, Error> {
+        let (_, _, tree) = self.default_datastore()?;
+        Walker::new(|id: &str, key: &Key| self.share_tree(id, key)).collect(tree)
+    }
+
+    pub fn secret(&self, entry: &Entry) -> Result<Data, Error> {
+        let mut data = self.secret_data(&entry.secret_id, &entry.key)?;
+        if entry.kind == "passkey" {
+            data = crate::entry::passkey_metadata(data);
+        }
+        Ok(data)
+    }
+
+    pub fn secret_data(&self, id: &str, key: &str) -> Result<Data, Error> {
+        let key = crypto::key(key, "entry secret key")?;
+        let data: StoredData = self.get(&["secret", id], "secret")?;
         data.open(&key, "secret data")
     }
+}
+
+pub fn seal(key: &Key, data: &impl Serialize) -> Result<Encrypted, Error> {
+    let plaintext =
+        Zeroizing::new(serde_json::to_vec(data).map_err(|_| Error::Invalid("vault data"))?);
+    crypto::encrypt(key, &plaintext)
 }
 
 struct Walker<F> {
@@ -175,6 +219,7 @@ impl<F: FnMut(&str, &Key) -> Result<Tree, Error>> Walker<F> {
                     kind: item.kind,
                     path: path.to_owned(),
                     urlfilter: item.urlfilter,
+                    metadata: Data::new(),
                     key,
                 });
             }
@@ -226,26 +271,6 @@ pub fn resolve<'a>(entries: &'a [Entry], target: &str) -> Result<&'a Entry, Erro
                 .join("\n"),
         )),
     }
-}
-
-pub fn field(secret: &serde_json::Map<String, Value>, field: Field) -> Result<&str, Error> {
-    let names: &[&str] = match field {
-        Field::Password => &["website_password_password", "application_password_password"],
-        Field::Username => &["website_password_username", "application_password_username"],
-        Field::Url => &["website_password_url"],
-        Field::Notes => &[
-            "website_password_notes",
-            "application_password_notes",
-            "note_notes",
-            "totp_notes",
-        ],
-        Field::Totp => &["website_password_totp_code", "totp_code"],
-        Field::Json => return Err(Error::MissingField),
-    };
-    names
-        .iter()
-        .find_map(|name| secret.get(*name).and_then(Value::as_str))
-        .ok_or(Error::MissingField)
 }
 
 #[cfg(test)]
