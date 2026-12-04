@@ -252,7 +252,7 @@ impl<'a> Vault<'a> {
         Ok(())
     }
 
-    pub fn save_share_mount(&self) -> Result<(), Error> {
+    pub fn save_share_mount(&mut self) -> Result<(), Error> {
         self.save(0)
     }
 
@@ -339,11 +339,14 @@ impl<'a> Vault<'a> {
         }
     }
 
-    fn save(&self, owner: usize) -> Result<(), Error> {
+    fn save(&mut self, owner: usize) -> Result<(), Error> {
         let container = &self.containers[owner];
         let encrypted = datastore::seal(&container.key, &container.tree)?;
+        let updated = fingerprint(&container.tree)?;
         self.check_current(owner)?;
-        self.client.save_tree(self.parent(owner), encrypted)
+        self.client.save_tree(self.parent(owner), encrypted)?;
+        self.containers[owner].original = updated;
+        Ok(())
     }
 
     fn check_current(&self, owner: usize) -> Result<(), Error> {
@@ -462,10 +465,25 @@ impl<'a> Vault<'a> {
         folder: &str,
         patch: Patch,
     ) -> anyhow::Result<Change> {
-        ensure!(!name.trim().is_empty(), "entry title must not be empty");
-        let location = self.folder(&path(folder)?)?;
         let mut data = Data::new();
         patch.apply(kind, &mut data, Some(name))?;
+        self.create_data(kind, name, folder, data)
+    }
+
+    pub fn create_data(
+        &mut self,
+        kind: Kind,
+        name: &str,
+        folder: &str,
+        mut data: Data,
+    ) -> anyhow::Result<Change> {
+        ensure!(!name.trim().is_empty(), "entry title must not be empty");
+        ensure!(
+            !matches!(kind, Kind::Passkey),
+            "passkey entries are read-only"
+        );
+        let location = self.folder(&path(folder)?)?;
+        data.insert(format!("{}_title", kind.name()), json!(name));
         let link = uuid()?;
         let mut key = Key::new([0; 32]);
         random(&mut *key)?;
@@ -492,6 +510,44 @@ impl<'a> Vault<'a> {
             )
         })?;
         Ok(Change { secret_id })
+    }
+
+    pub fn missing_folders(&self, input: &str) -> anyhow::Result<Vec<String>> {
+        let names = path(input)?;
+        let mut location = Location::default();
+        for (depth, name) in names.iter().enumerate() {
+            match self.find_folder(&location, name)? {
+                Some(index) => location = self.enter(&location, index)?,
+                None => {
+                    return Ok((depth..names.len())
+                        .map(|index| names[..=index].join("/"))
+                        .collect());
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    pub fn visit_matching_secrets(
+        &self,
+        includes: impl Fn(&str) -> bool,
+        mut visit: impl FnMut(&str, &Data),
+    ) -> anyhow::Result<()> {
+        let mut items = Vec::new();
+        self.collect_items(&Location::default(), &mut HashSet::new(), &mut items);
+        let mut seen = HashSet::new();
+        for item in items.iter().map(|location| location.item(self)) {
+            if item.deleted || item.kind == "passkey" || !includes(&item.name) {
+                continue;
+            }
+            if let (Some(id), Some(key)) = (item.secret_id.as_deref(), item.secret_key.as_deref())
+                && seen.insert(id)
+            {
+                let data = self.client.secret_data(id, key)?;
+                visit(&item.name, &data);
+            }
+        }
+        Ok(())
     }
 
     pub fn edit(
@@ -827,7 +883,7 @@ fn share_pointer(id: String, name: &str, share_id: &str, key: Zeroizing<String>)
     }
 }
 
-fn valid_segment(segment: &str) -> bool {
+pub(crate) fn valid_segment(segment: &str) -> bool {
     !segment.trim().is_empty() && !matches!(segment, "." | "..") && !segment.contains('/')
 }
 

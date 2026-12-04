@@ -9,6 +9,7 @@ repository = "https://github.com/kmou424/psono-cli"
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
 crypto_box = "0.9"
 crypto_secretbox = "0.1"
 data-encoding = "2"

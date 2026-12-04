@@ -72,16 +72,22 @@ it to `--credentials-stdin`:
 psono-cli --credentials-stdin list < credentials.json
 ```
 
-For each credential, flags (`--server-url`, `--api-key-id`,
-`--api-key-private-key`, `--api-key-secret-key`) take precedence over stdin JSON,
-then environment JSON, then individual environment variables. Prefer stdin
-over key flags to avoid exposing keys in shell history or process listings.
-Explicit API key credentials override saved account sessions without using
-local config or session files.
-Use HTTPS and protect any credential files. Standard proxy environment variables
-apply unless `--no-proxy` or `PSONO_NO_PROXY=1` is set.
+Prefer stdin over key flags to avoid exposing keys in shell history or process
+listings. Use HTTPS and protect any credential files. See
+[authentication precedence](docs/reference/cli.md#global-options-and-authentication)
+for credential sources, session selection, and proxy options.
 
 ## Usage
+
+See the [CLI reference](docs/reference/cli.md) for all commands, flags, JSON
+output, and exit codes.
+
+| Task | Commands |
+|---|---|
+| Accounts and settings | `login`, `logout`, `status`, `whoami`, `config`, `server` |
+| Read vault entries | `list`, `search`, `tree`, `get`, `bearer`, `totp` |
+| Manage the vault | `create`, `edit`, `move`, `delete`, `restore`, `folder`, `share`, `api-key` |
+| Automate and migrate | `generate`, `run`, `export`, `import`, `completions` |
 
 ```sh
 psono-cli list --folder 'Team/Services' --json
@@ -153,9 +159,22 @@ psono-cli api-key delete '<API key ID>'
 Creation outputs the credentials once. Pipe JSON directly to an encryption
 tool; the decrypted JSON can be fed to `--credentials-stdin`.
 
+### Automate and migrate
+
+```sh
+psono-cli run --env-secret 'Build Variables' --map APP_USER='Example Account':username -- ./build
+psono-cli export --format psono-json --folder Team --output backup.json
+psono-cli import --format bitwarden-json bitwarden.json --folder Migration --dry-run --skip-duplicates
+psono-cli completions bash > psono-cli.bash
+```
+
+`run` passes secrets directly to the child environment. Exports and import
+files contain plaintext secrets; protect them accordingly.
+
 ## Development
 
-Run `just check` for formatting, Clippy, and tests. Use `just test-cargo` to
-run the tests directly with Cargo, or `just build` for a release build.
+Run `just check` for formatting, Clippy, and tests. The test gate tries Blaze
+when available and falls back to Cargo if Blaze fails. Use `just test-blaze`
+or `just test-cargo` to select a runner, or `just build` for a release build.
 
 Licensed under the [MIT License](LICENSE).

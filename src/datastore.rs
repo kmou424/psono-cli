@@ -166,6 +166,14 @@ impl Client {
         Walker::new(|id: &str, key: &Key| self.share_tree(id, key)).collect(tree)
     }
 
+    pub fn export_snapshot(&self) -> Result<(Vec<String>, Vec<Entry>), Error> {
+        let (_, _, tree) = self.default_datastore()?;
+        let mut walker = Walker::new(|id: &str, key: &Key| self.share_tree(id, key));
+        walker.folders = Some(Vec::new());
+        walker.walk(tree, "", 0)?;
+        Ok((walker.folders.unwrap(), walker.entries))
+    }
+
     pub fn secret(&self, entry: &Entry) -> Result<Data, Error> {
         let mut data = self.secret_data(&entry.secret_id, &entry.key)?;
         if entry.kind == "passkey" {
@@ -191,6 +199,7 @@ struct Walker<F> {
     fetch_share: F,
     active: HashSet<String>,
     entries: Vec<Entry>,
+    folders: Option<Vec<String>>,
 }
 
 impl<F: FnMut(&str, &Key) -> Result<Tree, Error>> Walker<F> {
@@ -199,6 +208,7 @@ impl<F: FnMut(&str, &Key) -> Result<Tree, Error>> Walker<F> {
             fetch_share,
             active: HashSet::new(),
             entries: Vec::new(),
+            folders: None,
         }
     }
 
@@ -230,6 +240,9 @@ impl<F: FnMut(&str, &Key) -> Result<Tree, Error>> Walker<F> {
             } else {
                 format!("{path}/{}", folder.name)
             };
+            if let Some(folders) = &mut self.folders {
+                folders.push(next.clone());
+            }
             self.walk(folder.tree, &next, depth + 1)?;
             if let (Some(id), Some(key)) = (folder.share_id, folder.share_secret_key) {
                 if !self.active.insert(id.clone()) {
