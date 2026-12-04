@@ -5,8 +5,9 @@ repo=https://github.com/kmou424/psono-cli
 
 usage() {
     printf '%s\n' \
-        'Usage: install.sh [--version TAG] [--install-dir DIR]' \
-        'Installs the latest release of psono-cli by default.' \
+        'Usage: install.sh [--canary | --version TAG] [--install-dir DIR]' \
+        'Installs the latest stable release of psono-cli by default.' \
+        'Use --canary to install the rolling main-branch pre-release.' \
         'Environment variables VERSION and INSTALL_DIR are also supported.'
 }
 
@@ -64,15 +65,27 @@ detect_target() {
 main() {
     version=${VERSION:-latest}
     dest=${INSTALL_DIR:-"$HOME/.local/bin"}
+    explicit_version=false
+    canary=false
 
     while [ "$#" -gt 0 ]; do
         case "$1" in
+            --canary)
+                [ "$explicit_version" = false ] || fail 'Cannot combine --canary with --version.'
+                canary=true
+                version=canary
+                shift
+                ;;
             --version)
+                [ "$canary" = false ] || fail 'Cannot combine --canary with --version.'
                 [ "$#" -ge 2 ] || fail '--version requires a release tag.'
+                explicit_version=true
                 version=$2
                 shift 2
                 ;;
             --version=*)
+                [ "$canary" = false ] || fail 'Cannot combine --canary with --version.'
+                explicit_version=true
                 version=${1#--version=}
                 shift
                 ;;

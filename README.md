@@ -12,6 +12,12 @@ are encrypted and decrypted locally.
 curl -fsSL https://raw.githubusercontent.com/kmou424/psono-cli/main/install.sh | sh
 ```
 
+Canary (rolling pre-release from `main`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kmou424/psono-cli/main/install.sh | sh -s -- --canary
+```
+
 To pin a release tag or choose a different install directory:
 
 ```sh

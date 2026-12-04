@@ -2,7 +2,13 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -10,6 +16,7 @@ permissions:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -25,6 +32,8 @@ jobs:
       TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Linux linker
         if: runner.os == 'Linux'
         run: |
@@ -32,10 +41,13 @@ jobs:
           sudo apt-get install -y clang mold
       - name: Install Rust
         run: rustup toolchain install 1.100.0 --profile minimal --target "$TARGET"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Build release archive
         run: |
           cargo build --locked --release --target "$TARGET"
-          tar -czf "psono-cli-$TARGET.tar.gz" -C "target/$TARGET/release" psono-cli
+          COPYFILE_DISABLE=1 tar -czf "psono-cli-$TARGET.tar.gz" -C "target/$TARGET/release" psono-cli
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -48,16 +60,64 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - name: Generate checksums
+      - name: Generate and verify checksums
         working-directory: dist
-        run: sha256sum psono-cli-*.tar.gz > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/psono-cli-*.tar.gz
-            dist/SHA256SUMS
-          fail_on_unmatched_files: true
+        run: |
+          sha256sum psono-cli-*.tar.gz > SHA256SUMS
+          sha256sum --strict --check SHA256SUMS
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            mode=tag
+            tag="$GITHUB_REF_NAME"
+            title="$tag"
+            install_cmd="curl -fsSL https://raw.githubusercontent.com/kmou424/psono-cli/main/install.sh | sh -s -- --version $tag"
+            if [[ "$tag" == *-* ]]; then
+              flags+=(--prerelease --latest=false)
+            fi
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            mode=canary
+            tag=canary
+            title="Canary (main @ $(git rev-parse --short HEAD))"
+            install_cmd="curl -fsSL https://raw.githubusercontent.com/kmou424/psono-cli/main/install.sh | sh -s -- --canary"
+            flags+=(--prerelease --latest=false)
+          else
+            printf 'Unsupported ref for release: %s\n' "$GITHUB_REF" >&2
+            exit 1
+          fi
+
+          changes="$(git --no-pager log --no-merges --format='- %s (%h)' -n 15 --)"
+          {
+            printf 'Commit: `%s`\n\n## Recent Changes\n\n%s\n' "$GITHUB_SHA" "$changes"
+            printf '\n## Install\n\n```sh\n%s\n```\n' "$install_cmd"
+            printf '\nVerify downloaded archives with `sha256sum -c SHA256SUMS`.\n'
+          } > notes.md
+
+          if [[ "$mode" == canary ]]; then
+            git tag -f canary "$GITHUB_SHA"
+            git push -f origin refs/tags/canary
+          fi
+
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" dist/* --verify-tag \
+              --title "$title" --notes-file notes.md "${flags[@]}"
+            exit 0
+          fi
+
+          gh release upload "$tag" dist/* --clobber
+          gh release edit "$tag" --draft=false \
+            --title "$title" --notes-file notes.md "${flags[@]}"
