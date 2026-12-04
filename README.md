@@ -6,12 +6,23 @@ are encrypted and decrypted locally.
 
 ## Installation
 
-Download `install.sh` from this repository and run `sh install.sh` to install the
-latest release on Linux (glibc) or macOS. The script verifies the archive against
-the release's `SHA256SUMS`. Set `VERSION` to a release tag (such as `v0.1.0`) to
-pin a release or set `INSTALL_DIR` to override `$HOME/.local/bin`.
+**Linux (glibc) and macOS**
 
-To build and install from a checkout:
+```sh
+curl -fsSL https://raw.githubusercontent.com/kmou424/psono-cli/main/install.sh | sh
+```
+
+To pin a release tag or choose a different install directory:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kmou424/psono-cli/main/install.sh | sh -s -- --version v0.1.1 --install-dir "$HOME/.local/bin"
+```
+
+The installer verifies the downloaded archive against the release's `SHA256SUMS`
+and installs `psono-cli` into `$HOME/.local/bin` by default. Environment
+variables `VERSION` and `INSTALL_DIR` are also supported.
+
+### Build from source
 
 ```sh
 cargo install --locked --path .
