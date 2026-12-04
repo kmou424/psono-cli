@@ -4,6 +4,50 @@ use super::*;
 use crate::entry::{Field, field};
 
 #[test]
+fn share_index_rebuilds_paths_without_crossing_share_or_deleted_boundaries() {
+    let mut tree: Tree = serde_json::from_value(json!({
+        "id": "root",
+        "share_index": {"stale": {}},
+        "folders": [
+            {
+                "id": "mount", "share_id": "shared", "share_secret_key": "fixture-key",
+                "folders": [{"id": "hidden", "share_id": "other", "share_secret_key": "fixture-hidden"}]
+            },
+            {"id": "parent", "items": [
+                {"id": "item", "share_id": "shared", "share_secret_key": "fixture-key"},
+                {"id": "deleted-item", "deleted": true, "share_id": "other", "share_secret_key": "fixture-hidden"}
+            ], "folders": [{"id": "incomplete", "share_id": "missing-key"}]},
+            {"id": "deleted-parent", "deleted": true, "folders": [
+                {"id": "deleted-child", "share_id": "other", "share_secret_key": "fixture-hidden"}
+            ]}
+        ]
+    }))
+    .unwrap();
+
+    tree.sync_share_index().unwrap();
+    assert!(
+        tree.extra["share_index"]
+            == json!({"shared": {"secret_key": "fixture-key", "paths": [["mount"], ["parent", "item"]]}})
+    );
+}
+
+#[test]
+fn share_index_disappears_when_the_last_pointer_is_removed() {
+    let mut tree: Tree = serde_json::from_value(json!({
+        "folders": [{"id": "mount", "share_id": "share", "share_secret_key": "fixture-key"}],
+        "metadata": true
+    }))
+    .unwrap();
+    tree.sync_share_index().unwrap();
+    assert!(tree.extra.contains_key("share_index"));
+
+    tree.folders.clear();
+    tree.sync_share_index().unwrap();
+    let saved = serde_json::to_value(tree).unwrap();
+    assert!(saved == json!({"metadata": true}));
+}
+
+#[test]
 fn walks_nested_folders_and_shares_without_listing_deleted_entries() {
     let key = "42".repeat(32);
     let tree = serde_json::from_value(json!({

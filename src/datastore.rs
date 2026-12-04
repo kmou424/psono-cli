@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -59,6 +60,77 @@ pub struct Tree {
     pub folders: Vec<Folder>,
     #[serde(flatten)]
     pub extra: Data,
+}
+
+#[derive(Serialize)]
+struct ShareIndexEntry<'a> {
+    secret_key: &'a str,
+    paths: Vec<Vec<&'a str>>,
+}
+
+type ShareIndex<'a> = BTreeMap<&'a str, ShareIndexEntry<'a>>;
+
+impl Tree {
+    pub fn sync_share_index(&mut self) -> Result<(), Error> {
+        let mut index = ShareIndex::new();
+        self.collect_share_index(&mut Vec::new(), &mut index);
+        if index.is_empty() {
+            self.extra.remove("share_index");
+        } else {
+            let index = serde_json::to_value(index).map_err(|_| Error::Invalid("share index"))?;
+            self.extra.insert("share_index".to_owned(), index);
+        }
+        Ok(())
+    }
+
+    fn collect_share_index<'a>(&'a self, path: &mut Vec<&'a str>, index: &mut ShareIndex<'a>) {
+        for folder in self.folders.iter().filter(|folder| !folder.deleted) {
+            let Some(id) = string_field(&folder.tree.extra, "id") else {
+                continue;
+            };
+            path.push(id);
+            if let Some(share_id) = folder.share_id.as_deref() {
+                // The pointer belongs to this tree, but its contents do not.
+                if let Some(key) = folder.share_secret_key.as_ref() {
+                    index_share(index, share_id, key, path);
+                }
+            } else {
+                folder.tree.collect_share_index(path, index);
+            }
+            path.pop();
+        }
+        for item in self.items.iter().filter(|item| !item.deleted) {
+            if let (Some(id), Some(share_id), Some(key)) = (
+                string_field(&item.extra, "id"),
+                string_field(&item.extra, "share_id"),
+                string_field(&item.extra, "share_secret_key"),
+            ) {
+                path.push(id);
+                index_share(index, share_id, key, path);
+                path.pop();
+            }
+        }
+    }
+}
+
+fn string_field<'a>(data: &'a Data, field: &str) -> Option<&'a str> {
+    data.get(field).and_then(Value::as_str)
+}
+
+fn index_share<'a>(
+    index: &mut ShareIndex<'a>,
+    share_id: &'a str,
+    secret_key: &'a str,
+    path: &[&'a str],
+) {
+    index
+        .entry(share_id)
+        .or_insert_with(|| ShareIndexEntry {
+            secret_key,
+            paths: Vec::new(),
+        })
+        .paths
+        .push(path.to_vec());
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]

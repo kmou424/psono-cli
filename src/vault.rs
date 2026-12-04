@@ -125,12 +125,6 @@ impl<'a> Vault<'a> {
         struct Created {
             share_id: String,
         }
-        #[derive(Serialize)]
-        struct ItemShare<'a> {
-            items: [&'a Item; 1],
-            #[serde(rename = "type")]
-            kind: &'a str,
-        }
         let names = path(target)?;
         let (name, parents) = names
             .split_last()
@@ -150,7 +144,7 @@ impl<'a> Vault<'a> {
         );
         let share_key = crypto::random_key()?;
         let mut links = HashSet::new();
-        let (id, link, data) = if let Some(index) = folder {
+        let (id, link, mut payload) = if let Some(index) = folder {
             let folder = &tree.folders[index];
             ensure!(folder.share_id.is_none(), "target is already a share");
             let mut payload = folder.tree.clone();
@@ -164,7 +158,7 @@ impl<'a> Vault<'a> {
                 .filter(|value| !value.is_empty())
                 .unwrap_or(&id)
                 .to_owned();
-            (id, link, datastore::seal(&share_key, &payload)?)
+            (id, link, payload)
         } else if let Some((_, item)) = item {
             let link = link_id(item).context("entry link ID is required to share an item")?;
             ensure!(
@@ -172,21 +166,20 @@ impl<'a> Vault<'a> {
                 "target is not a shareable entry"
             );
             links.insert(link.to_owned());
-            let payload = ItemShare {
-                items: [item],
-                kind: &item.kind,
+            let payload = Tree {
+                items: vec![item.clone()],
+                extra: Data::from_iter([("type".to_owned(), json!(item.kind))]),
+                ..Tree::default()
             };
             let id = text(&item.extra, "id")
                 .filter(|value| !value.is_empty())
                 .unwrap_or(link);
-            (
-                id.to_owned(),
-                link.to_owned(),
-                datastore::seal(&share_key, &payload)?,
-            )
+            (id.to_owned(), link.to_owned(), payload)
         } else {
             return Err(Error::NotFound.into());
         };
+        payload.sync_share_index()?;
+        let data = datastore::seal(&share_key, &payload)?;
         let item_index = item.map(|(index, _)| index);
         let key_hex = Zeroizing::new(hex::encode(*share_key));
         let key = crypto::encrypt(&self.client.user_key, key_hex.as_bytes())?;
@@ -350,6 +343,7 @@ impl<'a> Vault<'a> {
     }
 
     fn save(&mut self, owner: usize) -> Result<(), Error> {
+        self.containers[owner].tree.sync_share_index()?;
         let container = &self.containers[owner];
         let encrypted = datastore::seal(&container.key, &container.tree)?;
         let updated = fingerprint(&container.tree)?;
