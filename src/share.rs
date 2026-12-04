@@ -324,19 +324,28 @@ fn accept(client: &Client, id: &str, mount: Option<&str>) -> anyhow::Result<()> 
     let rights = client.share_rights()?;
     let right = rights
         .iter()
-        .find(|right| right.share_right_id == id && right.share_right_accepted.is_none())
-        .context("pending share right not found")?;
-    let key = right.key(client)?;
-    let title = right.title(&key)?.context("share title is unavailable")?;
+        .find(|right| right.share_right_id == id && right.share_right_accepted != Some(false))
+        .context("pending or accepted share right not found")?;
+    let accepted = right.share_right_accepted == Some(true);
     let mut vault = Vault::load_default(client)?;
-    vault.prepare_share_mount(mount.unwrap_or(&title), &right.id, &key)?;
-    let key_hex = Zeroizing::new(hex::encode(*key));
-    let wrapped = crypto::encrypt(&client.user_key, key_hex.as_bytes())?;
-    client.write_empty(
-        Method::POST, &["share", "right", "accept"], &json!({
-            "share_right_id": id, "key": wrapped.text, "key_nonce": wrapped.nonce, "key_type": "symmetric",
-        }), "accept share right",
-    ).context("share acceptance could not be confirmed; inspect the right before retrying")?;
+    if accepted && vault.has_share_mount(&right.id)? {
+        return Ok(());
+    }
+    let key = right.key(client)?;
+    let name = match mount {
+        Some(name) => name.to_owned(),
+        None => right.title(&key)?.context("share title is unavailable")?,
+    };
+    vault.prepare_share_mount(&name, &right.id, &key)?;
+    if !accepted {
+        let key_hex = Zeroizing::new(hex::encode(*key));
+        let wrapped = crypto::encrypt(&client.user_key, key_hex.as_bytes())?;
+        client.write_empty(
+            Method::POST, &["share", "right", "accept"], &json!({
+                "share_right_id": id, "key": wrapped.text, "key_nonce": wrapped.nonce, "key_type": "symmetric",
+            }), "accept share right",
+        ).context("share acceptance could not be confirmed; inspect the right before retrying")?;
+    }
     vault.save_share_mount().with_context(|| {
         format!("share right {id:?} was accepted, but its datastore pointer could not be saved")
     })

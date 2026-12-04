@@ -86,7 +86,7 @@ impl<'a> Vault<'a> {
         Ok(vault)
     }
 
-    pub fn share_pointer(&self, id: &str) -> anyhow::Result<Option<(&str, Key)>> {
+    fn find_share_pointer(&self, id: &str) -> Result<Option<&Folder>, Error> {
         fn find<'a>(tree: &'a Tree, id: &str, depth: usize) -> Result<Option<&'a Folder>, Error> {
             if depth > 128 {
                 return Err(Error::TreeDepth);
@@ -101,7 +101,15 @@ impl<'a> Vault<'a> {
             }
             Ok(None)
         }
-        find(&self.containers[0].tree, id, 0)?
+        find(&self.containers[0].tree, id, 0)
+    }
+
+    pub fn has_share_mount(&self, id: &str) -> Result<bool, Error> {
+        Ok(self.find_share_pointer(id)?.is_some())
+    }
+
+    pub fn share_pointer(&self, id: &str) -> anyhow::Result<Option<(&str, Key)>> {
+        self.find_share_pointer(id)?
             .map(|folder| {
                 let key = folder
                     .share_secret_key
@@ -145,7 +153,9 @@ impl<'a> Vault<'a> {
         let (id, link, data) = if let Some(index) = folder {
             let folder = &tree.folders[index];
             ensure!(folder.share_id.is_none(), "target is already a share");
-            collect_links(&folder.tree, &mut links, 0)?;
+            let mut payload = folder.tree.clone();
+            prune_deleted(&mut payload, 0)?;
+            collect_links(&payload, &mut links)?;
             let id = text(&folder.tree.extra, "id")
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
@@ -154,14 +164,14 @@ impl<'a> Vault<'a> {
                 .filter(|value| !value.is_empty())
                 .unwrap_or(&id)
                 .to_owned();
-            (id, link, datastore::seal(&share_key, &folder.tree)?)
+            (id, link, datastore::seal(&share_key, &payload)?)
         } else if let Some((_, item)) = item {
             let link = link_id(item).context("entry link ID is required to share an item")?;
             ensure!(
                 item.secret_id.is_some() && !item.kind.is_empty(),
                 "target is not a shareable entry"
             );
-            links.insert(link);
+            links.insert(link.to_owned());
             let payload = ItemShare {
                 items: [item],
                 kind: &item.kind,
@@ -201,7 +211,7 @@ impl<'a> Vault<'a> {
             .into_iter()
             .filter_map(|link| {
                 self.client
-                    .move_link(link, Parent::Share(&created.share_id))
+                    .move_link(&link, Parent::Share(&created.share_id))
                     .err()
                     .map(|error| format!("{link:?}: {error}"))
             })
@@ -647,21 +657,19 @@ impl<'a> Vault<'a> {
         let location = self.item(target, if permanent { None } else { Some(false) })?;
         let item = location.item(self);
         ensure!(item.kind != "passkey", "passkey entries are read-only");
-        let link = link_id(item).map(str::to_owned);
         if permanent {
-            if let Some(link) = &link {
-                self.check_current(location.folder.owner)?;
-                match self.client.delete_link(link) {
-                    Ok(()) | Err(Error::Http(_, reqwest::StatusCode::NOT_FOUND)) => {}
-                    Err(error) => return Err(error.into()),
-                }
+            let link = link_id(item).context("entry link ID is required for permanent deletion")?;
+            self.check_current(location.folder.owner)?;
+            match self.client.delete_link(link) {
+                Ok(()) | Err(Error::Http(_, reqwest::StatusCode::NOT_FOUND)) => {}
+                Err(error) => return Err(error.into()),
             }
             self.tree_mut(&location.folder).items.remove(location.index);
         } else {
             self.tree_mut(&location.folder).items[location.index].deleted = true;
         }
         self.save(location.folder.owner).map_err(|error| {
-            if permanent && link.is_some() {
+            if permanent {
                 anyhow::anyhow!("secret link is removed, but its tree could not be saved: {error}")
             } else {
                 error.into()
@@ -850,22 +858,34 @@ fn fingerprint(tree: &Tree) -> Result<[u8; 32], Error> {
 }
 
 fn link_id(item: &Item) -> Option<&str> {
-    text(&item.extra, "link_id")
-        .or_else(|| text(&item.extra, "id"))
-        .filter(|id| !id.is_empty())
+    ["link_id", "id"]
+        .into_iter()
+        .filter_map(|key| text(&item.extra, key))
+        .find(|id| !id.trim().is_empty())
 }
 
-fn collect_links<'a>(
-    tree: &'a Tree,
-    links: &mut HashSet<&'a str>,
-    depth: usize,
-) -> anyhow::Result<()> {
-    ensure!(depth <= 128, Error::TreeDepth);
+fn prune_deleted(tree: &mut Tree, depth: usize) -> Result<(), Error> {
+    if depth > 128 {
+        return Err(Error::TreeDepth);
+    }
+    tree.items.retain(|item| !item.deleted);
+    tree.folders.retain(|folder| !folder.deleted);
+    for folder in &mut tree.folders {
+        prune_deleted(&mut folder.tree, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn collect_links(tree: &Tree, links: &mut HashSet<String>) -> anyhow::Result<()> {
     for item in tree.items.iter().filter(|item| item.secret_id.is_some()) {
-        links.insert(link_id(item).context("a descendant entry has no link ID")?);
+        links.insert(
+            link_id(item)
+                .context("a descendant entry has no link ID")?
+                .to_owned(),
+        );
     }
     for folder in &tree.folders {
-        collect_links(&folder.tree, links, depth + 1)?;
+        collect_links(&folder.tree, links)?;
     }
     Ok(())
 }

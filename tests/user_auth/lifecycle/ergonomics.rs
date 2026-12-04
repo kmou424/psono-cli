@@ -184,6 +184,62 @@ fn run_injects_environment_and_mappings_and_returns_child_exit_code() {
 
 #[cfg(unix)]
 #[test]
+fn run_resolves_the_command_on_the_parent_path_before_injecting_path() {
+    use std::{env, fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (folder, mode, contents) in [
+        ("non-executable", 0o644, "#!/bin/sh\nexit 18\n"),
+        (
+            "parent",
+            0o755,
+            "#!/bin/sh\n[ \"$PATH\" = \"$1\" ] && exit 37\nexit 19\n",
+        ),
+        ("injected", 0o755, "#!/bin/sh\nexit 20\n"),
+    ] {
+        let path = dir.path().join(folder);
+        fs::create_dir(&path).unwrap();
+        let program = path.join("fixture-command");
+        fs::write(&program, contents).unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let injected = dir.path().join("injected");
+    let (url, worker) = fixture_server(
+        4,
+        json!({"items":[{"name":"Variables","type":"environment_variables","secret_id":"variables",
+            "secret_key":hex::encode(ENTRY_KEY)}]}),
+        HashMap::from([(
+            "variables",
+            json!({"environment_variables_variables":[{"key":"PATH","value":injected}]}),
+        )]),
+    );
+    let mut process = cli(dir.path());
+    process
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            env::join_paths(["non-executable", "parent"]).unwrap(),
+        )
+        .env("PSONO_CREDENTIALS_JSON", credentials_env(&url));
+    let output = run(
+        process,
+        &[
+            "run",
+            "--env-secret",
+            "Variables",
+            "--",
+            "fixture-command",
+            injected.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(37));
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    worker.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn run_forwards_actual_signal_status_and_child_streams() {
     use std::os::unix::process::ExitStatusExt;
 

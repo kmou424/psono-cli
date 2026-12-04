@@ -181,6 +181,63 @@ fn server_diagnostics_need_no_credentials() {
 }
 
 #[test]
+fn server_diagnostics_ignore_api_key_inputs_and_print_non_200_json_bodies() {
+    let (url, worker) = mock_server(4, |line, headers, _| {
+        assert!(!headers.contains_key("authorization"));
+        match line {
+            "GET /server/profile/info/ HTTP/1.1" => (200, json!({"version": "profile"})),
+            "GET /server/profile/healthcheck/ HTTP/1.1" => (503, json!({"healthy": false})),
+            "GET /server/env/healthcheck/ HTTP/1.1" => (201, json!({"source": "env"})),
+            "GET /server/flag/info/ HTTP/1.1" => (200, json!({"version": "flag"})),
+            _ => panic!("unexpected diagnostics route"),
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    success(run(
+        cli(dir.path()),
+        &["config", "set", "server_url", &format!("{url}/profile")],
+        None,
+    ));
+    let diagnostic = || {
+        let mut process = cli(dir.path());
+        process.env("PSONO_API_KEY_ID", "unrelated-key");
+        process
+    };
+    let info = json_output(run(diagnostic(), &["server", "info", "--json"], None));
+    assert_eq!(info["version"], "profile");
+    let health = run(diagnostic(), &["server", "healthcheck"], None);
+    assert!(!health.status.success());
+    assert_eq!(health.stdout, b"healthy: false\n");
+    assert!(String::from_utf8_lossy(&health.stderr).contains("503"));
+
+    let env_diagnostic = || {
+        let mut process = diagnostic();
+        process.env("PSONO_SERVER_URL", format!("{url}/env"));
+        process
+    };
+    let health = run(env_diagnostic(), &["server", "healthcheck", "--json"], None);
+    assert!(!health.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&health.stdout).unwrap(),
+        json!({"source": "env"})
+    );
+    assert!(String::from_utf8_lossy(&health.stderr).contains("201"));
+    let info = json_output(run(
+        env_diagnostic(),
+        &[
+            "server",
+            "info",
+            "--server-url",
+            &format!("{url}/flag"),
+            "--json",
+        ],
+        None,
+    ));
+    assert_eq!(info["version"], "flag");
+    worker.join().unwrap();
+}
+
+#[test]
 fn explicit_api_key_inputs_never_load_or_write_local_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");

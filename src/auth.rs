@@ -123,10 +123,13 @@ pub fn healthcheck(http: &HttpClient, base: &Url) -> Result<(reqwest::StatusCode
         .send()
         .map_err(|_| Error::Request("server healthcheck"))?;
     let status = response.status();
-    if !status.is_success() && status != reqwest::StatusCode::BAD_REQUEST {
-        return Err(Error::Http("server healthcheck", status));
+    match parse_response(response, "server healthcheck") {
+        Ok(body) => Ok((status, body)),
+        Err(_) if status != reqwest::StatusCode::OK => {
+            Err(Error::Http("server healthcheck", status))
+        }
+        Err(error) => Err(error),
     }
-    Ok((status, parse_response(response, "server healthcheck")?))
 }
 
 pub fn login(
