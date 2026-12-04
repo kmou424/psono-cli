@@ -45,7 +45,11 @@ Polish CLI ergonomics and add process-level secret injection and vault import/ex
 
 ## Checklist
 
-- [ ] Wave 1: Fix `BrokenPipe` handling globally, add `clap_complete` `completions` subcommand, and make `just test` resilient in seccomp containers.
-- [ ] Wave 2: Implement `run` subcommand (`--env-secret` and `--map`) with integration tests.
-- [ ] Wave 2: Implement `export` and `import` (`psono-json` and `bitwarden-json`, including `--dry-run`) with fixture tests.
-- [ ] Wave 3: Document CLI reference (`docs/reference/cli.md`) and update `README.md`.
+- [x] Wave 1: Fix `BrokenPipe` handling globally, add `clap_complete` `completions` subcommand, and make `just test` resilient in seccomp containers.
+- [x] Wave 2: Implement `run` subcommand (`--env-secret` and `--map`) with integration tests.
+- [x] Wave 2: Implement `export` and `import` (`psono-json` and `bitwarden-json`, including `--dry-run`) with fixture tests.
+- [x] Wave 3: Document CLI reference (`docs/reference/cli.md`) and update `README.md`.
+
+## Result
+
+Shipped in commit `e56a200`. Added `run` child-process env injection (`src/automation.rs`), Psono/Bitwarden JSON export & import (`src/transfer.rs`), shell completions (`bash`/`zsh`/`fish`), silent `BrokenPipe` handling, resilient `just test` fallback, and `docs/reference/cli.md`. Verified with `just check` (46 passed: 30 unit + 16 integration).
