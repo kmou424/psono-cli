@@ -2,7 +2,7 @@
 name = "psono-cli"
 version = "0.1.0"
 edition = "2024"
-description = "Read secrets and generate TOTP codes from Psono"
+description = "Manage Psono vault entries and generate passwords and TOTP codes"
 license = "MIT"
 repository = "https://github.com/kmou424/psono-cli"
 

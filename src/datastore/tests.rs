@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::entry::{Field, field};
 
 #[test]
 fn walks_nested_folders_and_shares_without_listing_deleted_entries() {

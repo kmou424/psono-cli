@@ -4,10 +4,13 @@ mod client;
 mod config;
 mod crypto;
 mod datastore;
+mod entry;
 mod error;
+mod generate;
 mod profiles;
 mod session;
 mod totp;
+mod vault;
 
 use std::{io, process::ExitCode};
 
