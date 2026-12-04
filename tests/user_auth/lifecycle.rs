@@ -3,6 +3,9 @@ use zeroize::Zeroizing;
 
 use super::*;
 
+#[path = "lifecycle/ergonomics.rs"]
+mod ergonomics;
+
 const OWNER: Account = Account {
     id: "owner-key",
     token: "owner",

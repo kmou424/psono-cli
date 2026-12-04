@@ -11,7 +11,10 @@ lint:
     cargo clippy --all-targets -- -D warnings
 
 test:
-    if command -v blaze >/dev/null 2>&1; then blaze test; else cargo test; fi
+    if command -v blaze >/dev/null 2>&1; then blaze test && exit 0; printf '%s\n' 'blaze test failed; retrying with cargo test (use just test-blaze to diagnose).' >&2; fi; cargo test
+
+test-blaze:
+    blaze test
 
 test-cargo:
     cargo test

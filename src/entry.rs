@@ -281,10 +281,7 @@ pub fn field(data: &Data, field: Field) -> Result<&str, Error> {
         Field::PublicKey => &["ssh_key_public_key", "ssh_key_public"],
         Field::PrivateKey => &["ssh_key_private_key", "ssh_key_private"],
         Field::Env(key) => {
-            return data
-                .get("environment_variables_variables")
-                .or_else(|| data.get("environment_variables"))
-                .and_then(Value::as_array)
+            return env_values(data)
                 .and_then(|pairs| {
                     pairs
                         .iter()
@@ -300,6 +297,25 @@ pub fn field(data: &Data, field: Field) -> Result<&str, Error> {
         .iter()
         .find_map(|name| data.get(*name).and_then(Value::as_str))
         .ok_or(Error::MissingField)
+}
+
+fn env_values(data: &Data) -> Option<&Vec<Value>> {
+    data.get("environment_variables_variables")
+        .or_else(|| data.get("environment_variables"))
+        .and_then(Value::as_array)
+}
+
+pub fn env_pairs(data: &Data) -> anyhow::Result<Vec<(&str, &str)>> {
+    env_values(data)
+        .context("environment variables array is unavailable")?
+        .iter()
+        .map(|pair| {
+            pair["key"]
+                .as_str()
+                .zip(pair["value"].as_str())
+                .context("invalid environment variable pair")
+        })
+        .collect()
 }
 
 pub fn passkey_metadata(data: Data) -> Data {

@@ -5,13 +5,13 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use crate::{
-    api_key, auth,
+    api_key, auth, automation,
     client::{Client, http_client},
     config, datastore,
     entry::{self, Field, Kind, Patch},
@@ -21,6 +21,7 @@ use crate::{
     session::{Session, Store},
     share,
     totp::Totp,
+    transfer,
     vault::Vault,
 };
 
@@ -81,6 +82,21 @@ enum Command {
     },
     /// Generate random passwords without connecting to the server.
     Generate(generate::Options),
+    /// Generate a shell completion script without connecting to the server.
+    Completions { shell: Shell },
+    /// Launch a command with selected vault secrets in its environment.
+    Run(automation::Run),
+    /// Export decrypted entries as plaintext JSON.
+    Export {
+        #[arg(long, value_enum)]
+        format: transfer::ExportFormat,
+        #[arg(long)]
+        folder: Option<String>,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Import entries from a plaintext JSON file.
+    Import(transfer::Import),
     /// Create an entry.
     Create {
         #[arg(value_enum)]
@@ -160,6 +176,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Shell {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 #[derive(Subcommand)]
@@ -243,6 +266,19 @@ impl Cli {
                     writeln!(out, "{}", *options.password()?)?;
                 }
             }
+            Command::Completions { shell } => {
+                let shell = match shell {
+                    Shell::Bash => clap_complete::Shell::Bash,
+                    Shell::Zsh => clap_complete::Shell::Zsh,
+                    Shell::Fish => clap_complete::Shell::Fish,
+                };
+                let mut script = Vec::new();
+                clap_complete::generate(shell, &mut Self::command(), "psono-cli", &mut script);
+                out.write_all(&script)?;
+            }
+            Command::Run(command) if !command.needs_vault() => {
+                command.execute(None)?;
+            }
             Command::Config(command) => command.run(auth.profile, &mut out)?,
             Command::Server(command) => command.run(&auth, stateless, &mut out)?,
             Command::Login {
@@ -286,10 +322,11 @@ impl Cli {
                 let session = auth::login(&http, base, username, &password, totp, yubikey_otp)?;
                 drop(password);
                 local.store()?.save(&session)?;
+                write_status(&mut out, &Status::session(&local.name, &session), false)?;
+                out.flush()?;
                 eprintln!(
                     "Session files are protected by local file permissions, not an OS keyring."
                 );
-                write_status(&mut out, &Status::session(&local.name, &session), false)?;
             }
             Command::Logout => {
                 ensure!(
@@ -631,6 +668,13 @@ impl Command {
                     Totp::parse(entry::field(&data, Field::Totp)?)?.now()?
                 )?;
             }
+            Command::Run(command) => command.execute(Some(client))?,
+            Command::Export {
+                format: transfer::ExportFormat::PsonoJson,
+                folder,
+                output,
+            } => transfer::export(client, folder.as_deref(), output.as_deref(), &mut out)?,
+            Command::Import(command) => command.run(client, &mut out)?,
             Command::Tree {
                 folder,
                 depth,
