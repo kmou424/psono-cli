@@ -37,7 +37,7 @@ pub fn sign(private_key: &Key, message: &[u8]) -> String {
     hex::encode(SigningKey::from_bytes(private_key).sign(message).to_bytes())
 }
 
-fn open(
+pub fn open(
     cipher: &impl Aead<NonceSize = crypto_box::aead::consts::U24>,
     text: &str,
     nonce: &str,
@@ -65,8 +65,15 @@ pub fn decrypt(
 }
 
 pub fn encrypt(key: &Key, payload: &[u8]) -> Result<Encrypted, Error> {
+    seal(&XSalsa20Poly1305::new((&**key).into()), payload)
+}
+
+pub fn seal(
+    cipher: &impl Aead<NonceSize = crypto_box::aead::consts::U24>,
+    payload: &[u8],
+) -> Result<Encrypted, Error> {
     let nonce = XSalsa20Poly1305::generate_nonce(&mut OsRng);
-    let text = XSalsa20Poly1305::new((&**key).into())
+    let text = cipher
         .encrypt(&nonce, payload)
         .map_err(|_| Error::Encrypt)?;
     Ok(Encrypted {

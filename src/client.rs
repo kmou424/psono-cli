@@ -8,6 +8,7 @@ use reqwest::{
     header::HeaderValue,
     redirect::Policy,
 };
+use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use time::{OffsetDateTime, macros::format_description};
@@ -71,16 +72,7 @@ impl Client {
     pub fn login(config: Config) -> Result<Self, Error> {
         let signing_key = crypto::key(&config.api_key_private_key, "API key private key")?;
         let api_key = crypto::key(&config.api_key_secret_key, "API key secret key")?;
-        let builder = HttpClient::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(Policy::none());
-        let http = if config.no_proxy {
-            builder.no_proxy()
-        } else {
-            builder
-        }
-        .build()
-        .map_err(|_| Error::Request("HTTP client setup"))?;
+        let http = http_client(config.no_proxy)?;
         let ephemeral = SecretKey::generate(&mut OsRng);
         let info = serde_json::to_string(&LoginInfo {
             api_key_id: &config.api_key_id,
@@ -119,13 +111,20 @@ impl Client {
             "user secret key",
         )?;
         let user_key = crypto::key_from_plaintext(&user_secret, "user secret key")?;
-        let mut authorization =
-            HeaderValue::from_str(&Zeroizing::new(format!("Token {token}", token = *token)))
-                .map_err(|_| Error::Invalid("authorization token"))?;
-        authorization.set_sensitive(true);
+        Self::new(http, config.server_url, &token, session_key, user_key)
+    }
+
+    pub fn new(
+        http: HttpClient,
+        base: Url,
+        token: &str,
+        session_key: Key,
+        user_key: Key,
+    ) -> Result<Self, Error> {
+        let authorization = token_header(token)?;
         Ok(Self {
             http,
-            base: config.server_url,
+            base,
             authorization,
             session_key,
             user_key,
@@ -137,6 +136,17 @@ impl Client {
         segments: &[&str],
         operation: &'static str,
     ) -> Result<T, Error> {
+        let response = send(
+            self.http
+                .get(endpoint(&self.base, segments)?)
+                .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+                .header("Authorization-Validator", self.validator()?),
+            operation,
+        )?;
+        decode_response(response, &self.session_key, operation)
+    }
+
+    fn validator(&self) -> Result<HeaderValue, Error> {
         let time = OffsetDateTime::now_utc()
             .format(format_description!(
                 "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
@@ -154,31 +164,59 @@ impl Client {
         )
         .map_err(|_| Error::Invalid("authorization validator"))?;
         header.set_sensitive(true);
-        let response = send(
-            self.http
-                .get(endpoint(&self.base, segments)?)
-                .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
-                .header("Authorization-Validator", header),
-            operation,
-        )?;
-        let value: Value = parse_response(response, operation)?;
-        if value.get("text").is_some() && value.get("nonce").is_some() {
-            let encrypted: Encrypted =
-                serde_json::from_value(value).map_err(|_| Error::Invalid(operation))?;
-            let plaintext = crypto::decrypt(
-                &self.session_key,
-                &encrypted.text,
-                &encrypted.nonce,
-                operation,
-            )?;
-            crypto::json(&plaintext, operation)
-        } else {
-            serde_json::from_value(value).map_err(|_| Error::Invalid(operation))
-        }
+        Ok(header)
     }
 }
 
-fn endpoint(base: &Url, segments: &[&str]) -> Result<Url, Error> {
+pub fn token_header(token: &str) -> Result<HeaderValue, Error> {
+    if token.is_empty() || token.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(Error::Invalid("authorization token"));
+    }
+    let mut header = HeaderValue::from_str(&Zeroizing::new(format!("Token {token}")))
+        .map_err(|_| Error::Invalid("authorization token"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+pub fn decode_response<T: DeserializeOwned>(
+    response: Response,
+    session_key: &Key,
+    operation: &'static str,
+) -> Result<T, Error> {
+    let value: Value = parse_response(response, operation)?;
+    if value.get("text").is_some() && value.get("nonce").is_some() {
+        let encrypted: Encrypted =
+            serde_json::from_value(value).map_err(|_| Error::Invalid(operation))?;
+        let plaintext = crypto::decrypt(session_key, &encrypted.text, &encrypted.nonce, operation)?;
+        crypto::json(&plaintext, operation)
+    } else {
+        serde_json::from_value(value).map_err(|_| Error::Invalid(operation))
+    }
+}
+
+pub fn http_client(no_proxy: bool) -> Result<HttpClient, Error> {
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let tls = ClientConfig::builder_with_provider(oxitls_rustcrypto_provider::provider().into())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::Request("TLS setup"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let builder = HttpClient::builder()
+        .use_preconfigured_tls(tls)
+        .timeout(Duration::from_secs(30))
+        .redirect(Policy::none());
+    if no_proxy {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+    .build()
+    .map_err(|_| Error::Request("HTTP client setup"))
+}
+
+pub fn endpoint(base: &Url, segments: &[&str]) -> Result<Url, Error> {
     let mut url = base.clone();
     let mut path = url
         .path_segments_mut()
@@ -195,7 +233,7 @@ fn endpoint(base: &Url, segments: &[&str]) -> Result<Url, Error> {
     Ok(url)
 }
 
-fn send(request: RequestBuilder, operation: &'static str) -> Result<Response, Error> {
+pub fn send(request: RequestBuilder, operation: &'static str) -> Result<Response, Error> {
     let response = request.send().map_err(|_| Error::Request(operation))?;
     if !response.status().is_success() {
         return Err(Error::Http(operation, response.status()));
@@ -203,7 +241,7 @@ fn send(request: RequestBuilder, operation: &'static str) -> Result<Response, Er
     Ok(response)
 }
 
-fn parse_response<T: DeserializeOwned>(
+pub fn parse_response<T: DeserializeOwned>(
     response: Response,
     label: &'static str,
 ) -> Result<T, Error> {

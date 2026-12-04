@@ -1,9 +1,24 @@
-use std::io::{self, Write};
+use std::{
+    env,
+    io::{self, Read, Write},
+    path::PathBuf,
+};
 
+use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
-use crate::{client::Client, config, datastore, totp::Totp};
+use crate::{
+    auth,
+    client::{Client, http_client},
+    config, datastore,
+    error::Error,
+    profiles::{self, ProfileConfig, Profiles},
+    session::{Session, Store},
+    totp::Totp,
+};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -20,6 +35,8 @@ pub struct Cli {
     credentials_stdin: bool,
     #[arg(long, global = true, help = "Disable HTTP proxies")]
     no_proxy: bool,
+    #[arg(long, global = true, env = "PSONO_PROFILE")]
+    profile: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -53,6 +70,75 @@ enum Command {
     Bearer { target: String },
     /// Generate a time-based one-time password for an entry.
     Totp { target: String },
+    /// Inspect or edit local profiles.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Inspect a server without credentials.
+    #[command(subcommand)]
+    Server(ServerCommand),
+    /// Sign in with a Psono account and save an encrypted local session.
+    Login {
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long, value_parser = secret)]
+        totp: Option<Zeroizing<String>>,
+        #[arg(long, value_parser = secret)]
+        yubikey_otp: Option<Zeroizing<String>>,
+    },
+    /// Revoke the saved session and clear it from disk.
+    Logout,
+    /// Show authentication status for the active profile.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the identity and authentication mode for the active profile.
+    Whoami {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    Set {
+        key: String,
+        value: String,
+    },
+    #[command(subcommand)]
+    Profile(ProfileCommand),
+}
+
+#[derive(Subcommand)]
+enum ProfileCommand {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Use {
+        name: String,
+    },
+    Remove {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServerCommand {
+    Info {
+        #[arg(long)]
+        json: bool,
+    },
+    Healthcheck {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -67,19 +153,352 @@ pub enum Field {
 
 impl Cli {
     pub fn run(self, mut out: impl Write) -> anyhow::Result<()> {
-        let config = config::Config::load(
-            config::Inputs {
+        let auth = AuthInputs {
+            inputs: config::Inputs {
                 server_url: self.server_url,
                 api_key_id: self.api_key_id,
                 api_key_private_key: self.api_key_private_key,
                 api_key_secret_key: self.api_key_secret_key,
             },
+            credentials_stdin: self.credentials_stdin,
+            no_proxy: self.no_proxy,
+            profile: self.profile.as_deref(),
+        };
+        let stateless = auth.inputs.has_api_key(auth.credentials_stdin);
+        match self.command {
+            Command::Config(command) => command.run(auth.profile, &mut out)?,
+            Command::Server(command) => command.run(&auth, stateless, &mut out)?,
+            Command::Login {
+                username,
+                password_stdin,
+                totp,
+                yubikey_otp,
+            } => {
+                ensure!(
+                    !stateless,
+                    "login uses a Psono account; remove stateless API key inputs before logging in"
+                );
+                let local = auth.local()?;
+                let username = username
+                    .as_deref()
+                    .or(local
+                        .profile()
+                        .and_then(|profile| profile.username.as_deref()))
+                    .context("missing username; use --username or config set username")?;
+                let base = profiles::resolve_server_url(
+                    auth.inputs.server_url.as_deref(),
+                    local.profile(),
+                )?;
+                let password = if password_stdin {
+                    let mut password = Zeroizing::new(String::new());
+                    io::stdin().read_to_string(&mut password).map_err(|_| {
+                        anyhow::anyhow!("could not read master password from stdin")
+                    })?;
+                    if password.ends_with('\n') {
+                        password.pop();
+                        if password.ends_with('\r') {
+                            password.pop();
+                        }
+                    }
+                    password
+                } else {
+                    auth::prompt_secret("Master password")?
+                };
+                ensure!(!password.is_empty(), "master password is required");
+                let http = http_client(profiles::no_proxy(auth.no_proxy, local.profile()))?;
+                let session = auth::login(&http, base, username, &password, totp, yubikey_otp)?;
+                drop(password);
+                local.store()?.save(&session)?;
+                eprintln!(
+                    "Session files are protected by local file permissions, not an OS keyring."
+                );
+                write_status(&mut out, &Status::session(&local.name, &session), false)?;
+            }
+            Command::Logout => {
+                ensure!(
+                    !stateless,
+                    "logout revokes saved user sessions; remove stateless API key inputs first"
+                );
+                let local = auth.local()?;
+                local.store()?.logout(|session| {
+                    let http = http_client(profiles::no_proxy(auth.no_proxy, local.profile()))?;
+                    Ok(auth::logout(&http, &session.base()?, &session.token)?)
+                })?;
+                writeln!(out, "Logged out of profile {}.", local.name)?;
+            }
+            Command::Status { json } | Command::Whoami { json } => {
+                if stateless {
+                    let profile = auth.profile.unwrap_or("default").to_owned();
+                    profiles::validate_name(&profile)?;
+                    let config = auth.api_key()?;
+                    write_status(
+                        &mut out,
+                        &Status {
+                            profile: &profile,
+                            auth_mode: "api_key",
+                            server_url: Some(config.server_url.as_str()),
+                            username: None,
+                            expires_at: None,
+                            active: true,
+                        },
+                        json,
+                    )?;
+                } else {
+                    let local = auth.local()?;
+                    let session = local.store()?.load()?;
+                    let status = match &session {
+                        Some(session) => Status::session(&local.name, session),
+                        None => Status {
+                            profile: &local.name,
+                            auth_mode: "none",
+                            server_url: local.profile().map(|profile| profile.server_url.as_str()),
+                            username: local
+                                .profile()
+                                .and_then(|profile| profile.username.as_deref()),
+                            expires_at: None,
+                            active: false,
+                        },
+                    };
+                    write_status(&mut out, &status, json)?;
+                }
+            }
+            command => {
+                let client = if stateless {
+                    Client::login(auth.api_key()?)?
+                } else {
+                    auth.session_client()?
+                };
+                command.run_vault(&client, &mut out)?;
+            }
+        }
+        out.flush()?;
+        Ok(())
+    }
+}
+
+struct AuthInputs<'a> {
+    inputs: config::Inputs,
+    credentials_stdin: bool,
+    no_proxy: bool,
+    profile: Option<&'a str>,
+}
+
+struct Local {
+    dir: PathBuf,
+    profiles: Profiles,
+    name: String,
+}
+
+impl Local {
+    fn profile(&self) -> Option<&ProfileConfig> {
+        self.profiles.profiles.get(&self.name)
+    }
+
+    fn store(&self) -> anyhow::Result<Store> {
+        Store::new(&self.dir, &self.name)
+    }
+}
+
+impl AuthInputs<'_> {
+    fn api_key(self) -> anyhow::Result<config::Config> {
+        config::Config::load(
+            self.inputs,
             self.credentials_stdin.then(|| io::stdin().lock()),
             self.no_proxy,
-        )?;
-        let client = Client::login(config)?;
+        )
+    }
+
+    fn local(&self) -> anyhow::Result<Local> {
+        let dir = profiles::config_dir()?;
+        let profiles = Profiles::load(&dir)?;
+        let name = profiles.active(self.profile)?.to_owned();
+        Ok(Local {
+            dir,
+            profiles,
+            name,
+        })
+    }
+
+    fn session_client(&self) -> anyhow::Result<Client> {
+        let local = self.local()?;
+        let session = local
+            .store()?
+            .load()
+            .context("could not load user session")?
+            .context(
+                "no saved session for the active profile; run login or supply API key credentials",
+            )?;
+        ensure!(
+            session.valid(),
+            "saved session has expired; run login again"
+        );
+        let env_url = env::var("PSONO_SERVER_URL").ok();
+        if let Some(raw) = self.inputs.server_url.as_deref().or(env_url.as_deref()) {
+            ensure!(
+                config::server_url(raw)? == session.base()?,
+                "server URL does not match the saved session; run login for this server"
+            );
+        }
+        session.client(profiles::no_proxy(self.no_proxy, local.profile()))
+    }
+}
+
+impl ConfigCommand {
+    fn run(self, selected: Option<&str>, mut out: impl Write) -> anyhow::Result<()> {
+        let dir = profiles::config_dir()?;
+        let mut profiles = Profiles::load(&dir)?;
+        match self {
+            Self::Show { json: true } => write_json(out, &profiles),
+            Self::Show { json: false } => {
+                write!(out, "{}", toml::to_string_pretty(&profiles)?)?;
+                Ok(())
+            }
+            Self::Set { key, value } => {
+                let name = profiles.active(selected)?.to_owned();
+                profiles.set(&name, &key, &value)?;
+                profiles.save(&dir)
+            }
+            Self::Profile(ProfileCommand::List { json }) => {
+                let active = profiles.active(selected)?;
+                let summaries: Vec<_> = profiles
+                    .profiles
+                    .iter()
+                    .map(|(name, profile)| ProfileSummary {
+                        name,
+                        active: name == active,
+                        profile,
+                    })
+                    .collect();
+                if json {
+                    write_json(out, &summaries)?;
+                } else {
+                    for summary in summaries {
+                        writeln!(
+                            out,
+                            "{}{}\t{}",
+                            if summary.active { "* " } else { "  " },
+                            summary.name,
+                            summary.profile.server_url.escape_debug()
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Profile(ProfileCommand::Use { name }) => {
+                profiles.use_profile(&name)?;
+                profiles.save(&dir)
+            }
+            Self::Profile(ProfileCommand::Remove { name }) => {
+                profiles.remove(&name)?;
+                ensure!(
+                    !Store::new(&dir, &name)?.exists()?,
+                    "profile has a saved session; run logout before removing it"
+                );
+                profiles.save(&dir)
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ProfileSummary<'a> {
+    name: &'a str,
+    active: bool,
+    #[serde(flatten)]
+    profile: &'a ProfileConfig,
+}
+
+impl ServerCommand {
+    fn run(
+        self,
+        auth: &AuthInputs<'_>,
+        stateless: bool,
+        mut out: impl Write,
+    ) -> anyhow::Result<()> {
+        let explicit_url = auth
+            .inputs
+            .server_url
+            .clone()
+            .or_else(|| env::var("PSONO_SERVER_URL").ok());
+        let local = if explicit_url.is_none() && !stateless {
+            Some(auth.local()?)
+        } else {
+            None
+        };
+        let profile = local.as_ref().and_then(Local::profile);
+        let base = profiles::resolve_server_url(explicit_url.as_deref(), profile)?;
+        let http = http_client(profiles::no_proxy(auth.no_proxy, profile))?;
+        let (body, json, status) = match self {
+            Self::Info { json } => (auth::info(&http, &base)?, json, None),
+            Self::Healthcheck { json } => {
+                let (status, body) = auth::healthcheck(&http, &base)?;
+                (body, json, Some(status))
+            }
+        };
+        if let (false, Some(fields)) = (json, body.as_object()) {
+            for (key, value) in fields {
+                writeln!(out, "{}: {value}", key.escape_debug())?;
+            }
+        } else {
+            write_json(&mut out, &body)?;
+        }
+        out.flush()?;
+        if let Some(status) = status.filter(|status| !status.is_success()) {
+            return Err(Error::Http("server healthcheck", status).into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct Status<'a> {
+    profile: &'a str,
+    auth_mode: &'static str,
+    server_url: Option<&'a str>,
+    username: Option<&'a str>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    expires_at: Option<OffsetDateTime>,
+    active: bool,
+}
+
+impl<'a> Status<'a> {
+    fn session(profile: &'a str, session: &'a Session) -> Self {
+        Self {
+            profile,
+            auth_mode: "user_session",
+            server_url: Some(&session.server_url),
+            username: Some(&session.username),
+            expires_at: Some(session.expires_at),
+            active: session.valid(),
+        }
+    }
+}
+
+fn write_status(mut out: impl Write, status: &Status<'_>, json: bool) -> anyhow::Result<()> {
+    if json {
+        return write_json(out, status);
+    }
+    let expires = status
+        .expires_at
+        .map(|date| date.format(&time::format_description::well_known::Rfc3339))
+        .transpose()?;
+    writeln!(
+        out,
+        "Profile: {}\nAuth mode: {}\nServer URL: {}\nUsername: {}\nExpires at: {}\nActive: {}",
+        status.profile,
+        status.auth_mode,
+        status.server_url.unwrap_or("-").escape_debug(),
+        status.username.unwrap_or("-").escape_debug(),
+        expires.as_deref().unwrap_or("-"),
+        status.active
+    )?;
+    Ok(())
+}
+
+impl Command {
+    fn run_vault(self, client: &Client, mut out: impl Write) -> anyhow::Result<()> {
         let entries = client.entries()?;
-        match self.command {
+        match self {
             Command::List { folder, json } => {
                 let prefix = folder
                     .as_deref()
@@ -119,8 +538,8 @@ impl Cli {
                     Totp::parse(datastore::field(&data, Field::Totp)?)?.now()?
                 )?;
             }
+            _ => unreachable!(),
         }
-        out.flush()?;
         Ok(())
     }
 }

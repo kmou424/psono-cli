@@ -32,6 +32,25 @@ pub struct Config {
 }
 
 impl Inputs {
+    pub fn has_api_key(&self, credentials_stdin: bool) -> bool {
+        self.has_cli_api_key(credentials_stdin)
+            || [
+                "PSONO_CREDENTIALS_JSON",
+                "PSONO_API_KEY_ID",
+                "PSONO_API_KEY_PRIVATE_KEY",
+                "PSONO_API_KEY_SECRET_KEY",
+            ]
+            .into_iter()
+            .any(|name| env::var_os(name).is_some())
+    }
+
+    fn has_cli_api_key(&self, credentials_stdin: bool) -> bool {
+        credentials_stdin
+            || self.api_key_id.is_some()
+            || self.api_key_private_key.is_some()
+            || self.api_key_secret_key.is_some()
+    }
+
     fn parse(json: &str, source: &'static str) -> Result<Self, Error> {
         serde_json::from_str(json).map_err(|_| Error::Invalid(source))
     }
@@ -84,30 +103,15 @@ impl Config {
                 });
             }
         }
-        Self::from_inputs(
-            inputs,
-            no_proxy || env::var("PSONO_NO_PROXY").as_deref() == Ok("1"),
-        )
-        .map_err(Into::into)
+        Self::from_inputs(inputs, no_proxy || env_no_proxy()).map_err(Into::into)
     }
 
     fn from_inputs(inputs: Inputs, no_proxy: bool) -> Result<Self, Error> {
         let raw_url = inputs
             .server_url
             .ok_or(Error::MissingCredential("server URL"))?;
-        let server_url =
-            Url::parse(raw_url.trim_end_matches('/')).map_err(|_| Error::Invalid("server URL"))?;
-        if !matches!(server_url.scheme(), "https" | "http")
-            || server_url.host().is_none()
-            || !server_url.username().is_empty()
-            || server_url.password().is_some()
-            || server_url.query().is_some()
-            || server_url.fragment().is_some()
-        {
-            return Err(Error::Invalid("server URL"));
-        }
         Ok(Self {
-            server_url,
+            server_url: server_url(&raw_url)?,
             no_proxy,
             api_key_id: inputs
                 .api_key_id
@@ -123,9 +127,42 @@ impl Config {
     }
 }
 
+pub fn server_url(raw: &str) -> Result<Url, Error> {
+    let mut url =
+        Url::parse(raw.trim_end_matches('/')).map_err(|_| Error::Invalid("server URL"))?;
+    if !matches!(url.scheme(), "https" | "http")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::Invalid("server URL"));
+    }
+    let path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&path);
+    Ok(url)
+}
+
+pub fn env_no_proxy() -> bool {
+    env::var("PSONO_NO_PROXY").as_deref() == Ok("1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_url_alone_does_not_select_api_key_auth() {
+        let mut inputs = Inputs {
+            server_url: Some("https://example.com".into()),
+            ..Inputs::default()
+        };
+        assert!(!inputs.has_cli_api_key(false));
+        assert!(inputs.has_cli_api_key(true));
+        inputs.api_key_id = Some(String::new());
+        assert!(inputs.has_cli_api_key(false));
+    }
 
     #[test]
     fn cli_and_stdin_merge_per_field() {

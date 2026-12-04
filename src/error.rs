@@ -8,7 +8,7 @@ pub enum Error {
     MissingCredential(&'static str),
     #[error("could not decrypt {0}")]
     Decrypt(&'static str),
-    #[error("could not encrypt authorization validator")]
+    #[error("could not encrypt payload")]
     Encrypt,
     #[error("{0} request failed")]
     Request(&'static str),
