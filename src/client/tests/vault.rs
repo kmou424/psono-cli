@@ -462,6 +462,13 @@ fn other_editable_types_round_trip_and_passkey_reads_are_metadata_only() {
     let entries = server.json(&["list", "--json"]);
     assert!(entries[0]["metadata"] == data);
     assert!(server.run(&["edit", "Passkey", "--name", "Other"]).is_err());
+    server.run(&["folder", "create", "Passkeys"]).unwrap();
+    server
+        .run(&["move", "Passkey", "--to", "Passkeys"])
+        .unwrap();
+    let moved = server.json(&["list", "--folder", "Passkeys", "--json"]);
+    assert_eq!(moved.as_array().map(Vec::len), Some(1));
+    assert_eq!(moved[0]["path"], "Passkeys");
 
     for (kind, fields, field, expected) in [
         (

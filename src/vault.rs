@@ -608,10 +608,6 @@ impl<'a> Vault<'a> {
 
     pub fn move_item(&mut self, target: &str, to: &str) -> anyhow::Result<()> {
         let source = self.item(target, Some(false))?;
-        ensure!(
-            source.item(self).kind != "passkey",
-            "passkey entries are read-only"
-        );
         let dest = self.folder(&path(to)?)?;
         if source.folder == dest {
             return Ok(());

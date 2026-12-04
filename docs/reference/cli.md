@@ -63,7 +63,8 @@ Passkey reads expose metadata only. Treat decrypted output as sensitive.
 | `folder delete <path> [--recursive]` | Remove an empty folder or hide a non-empty subtree without removing its entry links. |
 
 Entry types are `website_password`, `application_password`, `note`, `totp`,
-`environment_variables`, `ssh_key`, and `credit_card`. Passkeys are read-only.
+`environment_variables`, `ssh_key`, and `credit_card`. Passkeys cannot be
+created, edited, or deleted, but can be moved between folders.
 `create` and `edit` accept type-specific fields via `--username`, `--password`,
 `--url`, `--urlfilter`, `--notes`, `--totp`, repeated `--env KEY=VALUE`,
 `--public-key`, and `--private-key`. `--generate` supplies a password and
