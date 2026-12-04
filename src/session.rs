@@ -49,7 +49,8 @@ impl Session {
             &self.token,
             self.session_key,
             self.user_key,
-        )?)
+        )?
+        .with_private_key(Some(self.user_private_key)))
     }
 }
 

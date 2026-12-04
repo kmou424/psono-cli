@@ -1,10 +1,10 @@
 use crypto_box::{
-    SalsaBox,
+    PublicKey, SalsaBox, SecretKey,
     aead::{Aead, AeadCore, KeyInit},
 };
 use crypto_secretbox::XSalsa20Poly1305;
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -35,6 +35,19 @@ pub fn key_from_plaintext(input: &[u8], label: &'static str) -> Result<Key, Erro
 
 pub fn sign(private_key: &Key, message: &[u8]) -> String {
     hex::encode(SigningKey::from_bytes(private_key).sign(message).to_bytes())
+}
+
+pub fn random_key() -> anyhow::Result<Key> {
+    let mut key = Key::new([0; 32]);
+    OsRng
+        .try_fill_bytes(&mut *key)
+        .map_err(|_| anyhow::anyhow!("operating system randomness unavailable"))?;
+    Ok(key)
+}
+
+pub fn asymmetric(private: &Key, peer: &str) -> Result<SalsaBox, Error> {
+    let peer = PublicKey::from(bytes::<32>(peer, "peer public key")?);
+    Ok(SalsaBox::new(&peer, &SecretKey::from(**private)))
 }
 
 pub fn open(

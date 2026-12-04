@@ -11,7 +11,7 @@ use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use crate::{
-    auth,
+    api_key, auth,
     client::{Client, http_client},
     config, datastore,
     entry::{self, Field, Kind, Patch},
@@ -19,6 +19,7 @@ use crate::{
     generate,
     profiles::{self, ProfileConfig, Profiles},
     session::{Session, Store},
+    share,
     totp::Totp,
     vault::Vault,
 };
@@ -120,6 +121,12 @@ enum Command {
     /// Manage vault folders.
     #[command(subcommand)]
     Folder(FolderCommand),
+    /// Manage shares and invitations.
+    #[command(subcommand)]
+    Share(share::Command),
+    /// Manage API keys and secret bindings.
+    #[command(subcommand)]
+    ApiKey(api_key::Command),
     /// Print the password prefixed with "Bearer ".
     Bearer { target: String },
     /// Generate a time-based one-time password for an entry.
@@ -683,13 +690,15 @@ impl Command {
                     }
                 }
             }
+            Command::Share(command) => command.run(client, &mut out)?,
+            Command::ApiKey(command) => command.run(client, &mut out)?,
             _ => unreachable!(),
         }
         Ok(())
     }
 }
 
-fn write_json(mut out: impl Write, value: &impl serde::Serialize) -> anyhow::Result<()> {
+pub(crate) fn write_json(mut out: impl Write, value: &impl serde::Serialize) -> anyhow::Result<()> {
     serde_json::to_writer_pretty(&mut out, value)?;
     writeln!(out)?;
     Ok(())

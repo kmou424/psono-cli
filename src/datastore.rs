@@ -114,7 +114,7 @@ pub struct Entry {
     #[serde(skip_serializing_if = "Data::is_empty")]
     pub metadata: Data,
     #[serde(skip)]
-    key: Zeroizing<String>,
+    pub(crate) key: Zeroizing<String>,
 }
 
 impl Entry {

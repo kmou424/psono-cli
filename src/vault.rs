@@ -2,6 +2,8 @@ use std::{collections::HashSet, io::Write};
 
 use anyhow::{Context, ensure};
 use rand_core::{OsRng, RngCore};
+use reqwest::Method;
+use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -70,14 +72,188 @@ pub struct Change {
 }
 
 impl<'a> Vault<'a> {
-    pub fn load(client: &'a Client) -> anyhow::Result<Self> {
+    pub fn load_default(client: &'a Client) -> Result<Self, Error> {
         let (id, key, tree) = client.default_datastore()?;
-        let mut vault = Self {
+        Ok(Self {
             client,
             containers: vec![Container::new(id, key, tree)?],
-        };
+        })
+    }
+
+    pub fn load(client: &'a Client) -> anyhow::Result<Self> {
+        let mut vault = Self::load_default(client)?;
         vault.load_shares(&Location::default(), &mut HashSet::new(), 0)?;
         Ok(vault)
+    }
+
+    pub fn share_pointer(&self, id: &str) -> anyhow::Result<Option<(&str, Key)>> {
+        fn find<'a>(tree: &'a Tree, id: &str, depth: usize) -> Result<Option<&'a Folder>, Error> {
+            if depth > 128 {
+                return Err(Error::TreeDepth);
+            }
+            for folder in tree.folders.iter().filter(|folder| !folder.deleted) {
+                if folder.share_id.as_deref() == Some(id) {
+                    return Ok(Some(folder));
+                }
+                if let Some(found) = find(&folder.tree, id, depth + 1)? {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        }
+        find(&self.containers[0].tree, id, 0)?
+            .map(|folder| {
+                let key = folder
+                    .share_secret_key
+                    .as_deref()
+                    .context("share secret key is unavailable")?;
+                Ok((folder.name.as_str(), crypto::key(key, "share secret key")?))
+            })
+            .transpose()
+    }
+
+    pub fn create_share(&mut self, target: &str) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct Created {
+            share_id: String,
+        }
+        #[derive(Serialize)]
+        struct ItemShare<'a> {
+            items: [&'a Item; 1],
+            #[serde(rename = "type")]
+            kind: &'a str,
+        }
+        let names = path(target)?;
+        let (name, parents) = names
+            .split_last()
+            .context("cannot share the datastore root")?;
+        let parent = self.folder(parents)?;
+        let tree = self.tree(&parent);
+        let folder = self.find_folder(&parent, name)?;
+        let mut items = tree
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.deleted && &item.name == name);
+        let item = items.next();
+        ensure!(
+            items.next().is_none() && !(folder.is_some() && item.is_some()),
+            "share target is ambiguous"
+        );
+        let share_key = crypto::random_key()?;
+        let mut links = HashSet::new();
+        let (id, link, data) = if let Some(index) = folder {
+            let folder = &tree.folders[index];
+            ensure!(folder.share_id.is_none(), "target is already a share");
+            collect_links(&folder.tree, &mut links, 0)?;
+            let id = text(&folder.tree.extra, "id")
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .map_or_else(uuid, Ok)?;
+            let link = text(&folder.tree.extra, "link_id")
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&id)
+                .to_owned();
+            (id, link, datastore::seal(&share_key, &folder.tree)?)
+        } else if let Some((_, item)) = item {
+            let link = link_id(item).context("entry link ID is required to share an item")?;
+            ensure!(
+                item.secret_id.is_some() && !item.kind.is_empty(),
+                "target is not a shareable entry"
+            );
+            links.insert(link);
+            let payload = ItemShare {
+                items: [item],
+                kind: &item.kind,
+            };
+            let id = text(&item.extra, "id")
+                .filter(|value| !value.is_empty())
+                .unwrap_or(link);
+            (
+                id.to_owned(),
+                link.to_owned(),
+                datastore::seal(&share_key, &payload)?,
+            )
+        } else {
+            return Err(Error::NotFound.into());
+        };
+        let item_index = item.map(|(index, _)| index);
+        let key_hex = Zeroizing::new(hex::encode(*share_key));
+        let key = crypto::encrypt(&self.client.user_key, key_hex.as_bytes())?;
+        self.check_current(0)?;
+        let created: Created = self
+            .client
+            .write(
+                Method::POST,
+                &["share"],
+                &json!({
+                    "link_id": link,
+                    "data": data.text, "data_nonce": data.nonce,
+                    "parent_datastore_id": self.containers[0].id,
+                    "key": key.text, "key_nonce": key.nonce, "key_type": "symmetric",
+                }),
+                "create share",
+            )
+            .context("share creation could not be confirmed; inspect shares before retrying")?;
+        let mut links: Vec<_> = links.into_iter().collect();
+        links.sort_unstable();
+        let failures: Vec<_> = links
+            .into_iter()
+            .filter_map(|link| {
+                self.client
+                    .move_link(link, Parent::Share(&created.share_id))
+                    .err()
+                    .map(|error| format!("{link:?}: {error}"))
+            })
+            .collect();
+        ensure!(
+            failures.is_empty(),
+            "share {:?} was created, but link migration failed for {}; inspect this share and its links before retrying",
+            created.share_id,
+            failures.join("; ")
+        );
+        let pointer = share_pointer(id, name, &created.share_id, key_hex);
+        let owner = self.tree_mut(&parent);
+        if let Some(index) = folder {
+            owner.folders[index] = pointer;
+        } else if let Some(index) = item_index {
+            owner.items.remove(index);
+            owner.folders.push(pointer);
+        }
+        self.save(0).with_context(|| format!(
+            "share {:?} was created and its links migrated, but its datastore pointer could not be saved; inspect before retrying",
+            created.share_id
+        ))?;
+        Ok(created.share_id)
+    }
+
+    pub fn prepare_share_mount(&mut self, name: &str, id: &str, key: &Key) -> anyhow::Result<()> {
+        ensure!(
+            valid_segment(name),
+            "invalid mount name; supply --mount with a folder name"
+        );
+        let root = Location::default();
+        ensure!(
+            self.find_folder(&root, name)?.is_none()
+                && !self
+                    .tree(&root)
+                    .items
+                    .iter()
+                    .any(|item| !item.deleted && item.name == name),
+            "mount name already exists"
+        );
+        self.check_current(0)?;
+        self.tree_mut(&root).folders.push(share_pointer(
+            uuid()?,
+            name,
+            id,
+            Zeroizing::new(hex::encode(**key)),
+        ));
+        Ok(())
+    }
+
+    pub fn save_share_mount(&self) -> Result<(), Error> {
+        self.save(0)
     }
 
     fn load_shares(
@@ -621,6 +797,34 @@ fn link_id(item: &Item) -> Option<&str> {
     text(&item.extra, "link_id")
         .or_else(|| text(&item.extra, "id"))
         .filter(|id| !id.is_empty())
+}
+
+fn collect_links<'a>(
+    tree: &'a Tree,
+    links: &mut HashSet<&'a str>,
+    depth: usize,
+) -> anyhow::Result<()> {
+    ensure!(depth <= 128, Error::TreeDepth);
+    for item in tree.items.iter().filter(|item| item.secret_id.is_some()) {
+        links.insert(link_id(item).context("a descendant entry has no link ID")?);
+    }
+    for folder in &tree.folders {
+        collect_links(&folder.tree, links, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn share_pointer(id: String, name: &str, share_id: &str, key: Zeroizing<String>) -> Folder {
+    Folder {
+        name: name.to_owned(),
+        share_id: Some(share_id.to_owned()),
+        share_secret_key: Some(key),
+        tree: Tree {
+            extra: Data::from_iter([("id".to_owned(), json!(id))]),
+            ..Tree::default()
+        },
+        ..Folder::default()
+    }
 }
 
 fn valid_segment(segment: &str) -> bool {
