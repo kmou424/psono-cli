@@ -46,8 +46,12 @@ Extend `psono-cli` into a full read/write vault client supporting all Psono entr
 
 ## Checklist
 
-- [ ] Wave 1: Expand entry type schemas (`environment_variables`, `ssh_key`, `credit_card`, `passkey` metadata) and `get` field extraction.
-- [ ] Wave 1: Implement `generate` subcommand and `tree` view with unit tests.
-- [ ] Wave 2: Implement `POST /datastore/`, `PUT /share/`, `PUT/POST /secret/`, and `POST /secret/link/` client write primitives.
-- [ ] Wave 2: Implement `create`, `edit`, `move`, `delete`, `restore`, and `folder` subcommands.
-- [ ] Wave 3: Add mock HTTP end-to-end tests covering full CRUD, cross-share moves, read-only rejection, and update docs.
+- [x] Wave 1: Expand entry type schemas (`environment_variables`, `ssh_key`, `credit_card`, `passkey` metadata) and `get` field extraction.
+- [x] Wave 1: Implement `generate` subcommand and `tree` view with unit tests.
+- [x] Wave 2: Implement `POST /datastore/`, `PUT /share/`, `PUT/POST /secret/`, and `POST /secret/link/` client write primitives.
+- [x] Wave 2: Implement `create`, `edit`, `move`, `delete`, `restore`, and `folder` subcommands.
+- [x] Wave 3: Add mock HTTP end-to-end tests covering full CRUD, cross-share moves, read-only rejection, and update docs.
+
+## Result
+
+Shipped in commit `7b4b7d5`. Added typed support for all 7 writable Psono entry types plus read-only `passkey` metadata (`src/entry.rs`), offline password generator (`src/generate.rs`), `tree` view and full secret/folder CRUD with cross-container `POST /secret/link/` migration (`src/vault.rs`, `src/client.rs`). Verified with `just fmt-check`, `just lint`, and `cargo test` (37 passed: 30 unit + 7 integration).
