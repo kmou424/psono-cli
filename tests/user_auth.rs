@@ -16,6 +16,9 @@ use crypto_secretbox::XSalsa20Poly1305;
 use rand_core::OsRng;
 use serde_json::{Value, json};
 
+#[path = "user_auth/lifecycle.rs"]
+mod lifecycle;
+
 const USER: &str = "user@example.com";
 const PASSWORD: &[u8] = b"example passphrase\n";
 const AUTHKEY: &str = "4ca6ede8c999ac55148eec1107c8656eaf62000594738796e564e64ab9a48af4c3c0b6cc71603f3d13764d8a8aa4dd35117a71894c4727e074d4d133fcbcb62e";
@@ -275,7 +278,7 @@ fn cli_manages_default_and_explicit_profiles() {
 fn login_with_totp_saves_session_for_vault_and_logout() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
-    let (url, worker) = account_server(&["google_authenticator_2fa"], false, 11);
+    let (url, worker) = account_server(&["google_authenticator_2fa"], false, 12);
     success(run(
         cli(dir),
         &["--profile", "work", "config", "set", "server_url", &url],
@@ -330,6 +333,12 @@ fn login_with_totp_saves_session_for_vault_and_logout() {
     }
     let list = json_output(run(cli(dir), &["list", "--json"], None));
     assert_eq!(list[0]["name"], "Example Account");
+    let pending = json_output(run(
+        cli(dir),
+        &["share", "list", "--pending", "--json"],
+        None,
+    ));
+    assert!(pending[0]["title"] == "Example Share" && pending[0]["status"] == "pending");
     assert!(success(run(cli(dir), &["get", "Example Account"], None)) == b"example-field-value\n");
     success(run(cli(dir), &["logout"], None));
     assert!(!path.exists());
@@ -554,6 +563,25 @@ fn account_server(
                     entry.to_string().as_bytes(),
                 );
                 json!({"data":data,"data_nonce":data_nonce})
+            }
+            "GET /server/share/ HTTP/1.1" => {
+                assert!(active);
+                let sender = SecretKey::generate(&mut OsRng);
+                let share = [0x60; 32];
+                let (key, nonce) = seal(
+                    &SalsaBox::new(&user.public_key(), &sender),
+                    hex::encode(share).as_bytes(),
+                );
+                let (title, title_nonce) =
+                    seal(&XSalsa20Poly1305::new((&share).into()), b"Example Share");
+                json!({"shares":[{
+                    "id":"example-share","share_right_id":"pending-right",
+                    "share_right_read":true,"share_right_write":false,"share_right_grant":false,
+                    "share_right_accepted":null,"share_right_key_type":"asymmetric",
+                    "share_right_key":key,"share_right_key_nonce":nonce,
+                    "share_right_title":title,"share_right_title_nonce":title_nonce,
+                    "share_right_create_user_public_key":hex::encode(sender.public_key().as_bytes())
+                }]})
             }
             "POST /server/authentication/logout/ HTTP/1.1" => {
                 assert!(active);

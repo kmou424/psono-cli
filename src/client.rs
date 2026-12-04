@@ -52,6 +52,8 @@ struct LoginResponse {
 struct LoginUser {
     secret_key: String,
     secret_key_nonce: String,
+    private_key: Option<String>,
+    private_key_nonce: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -66,6 +68,7 @@ pub struct Client {
     authorization: HeaderValue,
     session_key: Key,
     pub user_key: Key,
+    user_private_key: Option<Key>,
 }
 
 pub enum Parent<'a> {
@@ -128,7 +131,18 @@ impl Client {
             "user secret key",
         )?;
         let user_key = crypto::key_from_plaintext(&user_secret, "user secret key")?;
-        Self::new(http, config.server_url, &token, session_key, user_key)
+        let private_key = match (login.user.private_key, login.user.private_key_nonce) {
+            (Some(text), Some(nonce)) => {
+                let plaintext = crypto::decrypt(&api_key, &text, &nonce, "user private key")?;
+                Some(crypto::key_from_plaintext(&plaintext, "user private key")?)
+            }
+            (None, None) => None,
+            _ => return Err(Error::Invalid("user private key envelope")),
+        };
+        Ok(
+            Self::new(http, config.server_url, &token, session_key, user_key)?
+                .with_private_key(private_key),
+        )
     }
 
     pub fn new(
@@ -145,7 +159,23 @@ impl Client {
             authorization,
             session_key,
             user_key,
+            user_private_key: None,
         })
+    }
+
+    pub fn with_private_key(mut self, key: Option<Key>) -> Self {
+        self.user_private_key = key;
+        self
+    }
+
+    pub fn user_private_key(&self) -> anyhow::Result<&Key> {
+        self.user_private_key
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("user private key is unavailable; sign in with an account or an API key that provides it"))
+    }
+
+    pub fn base(&self) -> &Url {
+        &self.base
     }
 
     pub fn get<T: DeserializeOwned>(
@@ -220,7 +250,7 @@ impl Client {
         self.write_empty(method, &[endpoint], &body, operation)
     }
 
-    fn write_empty(
+    pub(crate) fn write_empty(
         &self,
         method: Method,
         segments: &[&str],
@@ -231,7 +261,7 @@ impl Client {
             .map(|_| ())
     }
 
-    fn write<T: DeserializeOwned>(
+    pub(crate) fn write<T: DeserializeOwned>(
         &self,
         method: Method,
         segments: &[&str],

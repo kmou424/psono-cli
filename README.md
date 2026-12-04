@@ -127,6 +127,32 @@ process arguments. For environment variables, use an `env` array containing
 datastore or share. `folder delete --recursive` hides a non-empty subtree
 without permanently deleting its entry links.
 
+### Share folders and entries
+
+```sh
+psono-cli share create 'Team/Services'
+psono-cli share grant '<share ID>' --user reader@example.com --read
+psono-cli share list --pending
+psono-cli share accept '<share right ID>' --mount Services
+psono-cli share revoke '<share right ID>'
+```
+
+If share creation reports a migration or datastore save failure, inspect the
+reported share and links before retrying; creating again can make a duplicate share.
+
+### Manage API keys
+
+```sh
+psono-cli api-key list
+psono-cli api-key create --title 'Backup reader' --read --json \
+  | age -r '<age recipient>' -o backup-key.json.age
+psono-cli api-key secret add '<API key ID>' '<secret ID>'
+psono-cli api-key delete '<API key ID>'
+```
+
+Creation outputs the credentials once. Pipe JSON directly to an encryption
+tool; the decrypted JSON can be fed to `--credentials-stdin`.
+
 ## Development
 
 Run `just check` for formatting, Clippy, and tests. Use `just test-cargo` to

@@ -1,3 +1,4 @@
+mod api_key;
 mod auth;
 mod cli;
 mod client;
@@ -9,6 +10,7 @@ mod error;
 mod generate;
 mod profiles;
 mod session;
+mod share;
 mod totp;
 mod vault;
 
