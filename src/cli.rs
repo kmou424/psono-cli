@@ -280,7 +280,7 @@ impl Cli {
                 command.execute(None)?;
             }
             Command::Config(command) => command.run(auth.profile, &mut out)?,
-            Command::Server(command) => command.run(&auth, stateless, &mut out)?,
+            Command::Server(command) => command.run(&auth, &mut out)?,
             Command::Login {
                 username,
                 password_stdin,
@@ -530,18 +530,13 @@ struct ProfileSummary<'a> {
 }
 
 impl ServerCommand {
-    fn run(
-        self,
-        auth: &AuthInputs<'_>,
-        stateless: bool,
-        mut out: impl Write,
-    ) -> anyhow::Result<()> {
+    fn run(self, auth: &AuthInputs<'_>, mut out: impl Write) -> anyhow::Result<()> {
         let explicit_url = auth
             .inputs
             .server_url
             .clone()
             .or_else(|| env::var("PSONO_SERVER_URL").ok());
-        let local = if explicit_url.is_none() && !stateless {
+        let local = if explicit_url.is_none() {
             Some(auth.local()?)
         } else {
             None
@@ -564,7 +559,7 @@ impl ServerCommand {
             write_json(&mut out, &body)?;
         }
         out.flush()?;
-        if let Some(status) = status.filter(|status| !status.is_success()) {
+        if let Some(status) = status.filter(|&status| status != reqwest::StatusCode::OK) {
             return Err(Error::Http("server healthcheck", status).into());
         }
         Ok(())

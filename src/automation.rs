@@ -1,4 +1,12 @@
-use std::{collections::HashMap, ffi::OsString, process::Command, str::FromStr};
+use std::{
+    collections::HashMap,
+    env,
+    ffi::{OsStr, OsString},
+    fs::Metadata,
+    path::{self, Path, PathBuf},
+    process::Command,
+    str::FromStr,
+};
 
 use anyhow::{Context, ensure};
 use clap::Args;
@@ -70,13 +78,60 @@ fn inject(command: &mut Command, key: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn resolve_program(program: &OsStr) -> anyhow::Result<PathBuf> {
+    ensure!(!program.is_empty(), "child command name is empty");
+    let path = Path::new(program);
+    if program.as_encoded_bytes().contains(&b'/')
+        || cfg!(windows)
+            && (program.as_encoded_bytes().contains(&b'\\')
+                || matches!(path.components().next(), Some(path::Component::Prefix(_))))
+    {
+        return Ok(path.to_owned());
+    }
+    let parent_path = env::var_os("PATH").context("parent PATH is not set")?;
+    let program = env::split_paths(&parent_path)
+        .map(|directory| {
+            let candidate = directory.join(path);
+            if cfg!(windows) && candidate.extension().is_none() {
+                candidate.with_extension("exe")
+            } else {
+                candidate
+            }
+        })
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && executable(&metadata))
+        })
+        .context("child command is not executable on the parent PATH")?;
+    // Relative and empty PATH entries must also bypass the child's PATH lookup.
+    path::absolute(program).context("could not resolve child command path")
+}
+
+#[cfg(unix)]
+fn executable(metadata: &Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn executable(_: &Metadata) -> bool {
+    true
+}
+
 impl Run {
     pub fn needs_vault(&self) -> bool {
         !self.env_secret.is_empty() || !self.mappings.is_empty()
     }
 
     pub fn execute(self, client: Option<&Client>) -> anyhow::Result<()> {
-        let mut command = Command::new(&self.command[0]);
+        let program = if self.needs_vault() {
+            resolve_program(&self.command[0])?
+        } else {
+            PathBuf::from(&self.command[0])
+        };
+        let mut command = Command::new(program);
         command.args(&self.command[1..]);
         if let Some(client) = client {
             let entries = client.entries()?;

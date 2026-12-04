@@ -183,12 +183,40 @@ fn command(dir: &Path, bundle: &[u8], args: &[&str]) -> Output {
     run(process, args, Some(bundle))
 }
 
+fn team_folder() -> Value {
+    json!({"id":"folder-link","name":"Team","items":[entry()],
+        "folders":[{"name":"Nested","items":[{"id":"second-link","name":"Second","secret_id":"second","type":"note","secret_key":hex::encode(ENTRY_KEY)}]}]
+    })
+}
+
 #[test]
 fn share_create_migrates_nested_links_and_saves_only_the_pointer() {
+    let folder = team_folder();
+    assert_share_creation(folder.clone(), folder);
+}
+
+#[test]
+fn share_create_excludes_deleted_items_and_folders_from_payload_and_migrations() {
+    let folder = team_folder();
+    let mut incoming = folder.clone();
+    let deleted_item = json!({"id":"deleted-link","name":"Deleted","secret_id":"deleted",
+        "type":"note","deleted":true});
+    incoming["items"].as_array_mut().unwrap().push(deleted_item);
+    let nested = &mut incoming["folders"][0];
+    nested["items"].as_array_mut().unwrap().push(json!({
+        "id":"nested-deleted-link","name":"Deleted nested","secret_id":"nested-deleted",
+        "type":"note","deleted":true
+    }));
+    nested["folders"] = json!([{"name":"Deleted folder","deleted":true,"items":[
+        {"id":"hidden-link","name":"Hidden","secret_id":"hidden","type":"note"}
+    ]}]);
+    assert_share_creation(incoming, folder);
+}
+
+fn assert_share_creation(folder: Value, mut expected_payload: Value) {
     let dir = tempfile::tempdir().unwrap();
-    let initial = json!({"folders":[{"id":"folder-link","name":"Team","items":[entry()],
-        "folders":[{"name":"Nested","items":[{"id":"second-link","name":"Second","secret_id":"second","type":"note","secret_key":hex::encode(ENTRY_KEY)}]}]
-    }],"keep":true});
+    let initial = json!({"folders":[folder],"keep":true});
+    expected_payload.as_object_mut().unwrap().remove("name");
     let mut share_key = None;
     let mut migrations = Vec::new();
     let (url, worker) = mock_server(9, move |line, headers, body| {
@@ -208,10 +236,7 @@ fn share_create_migrates_nested_links_and_saves_only_the_pointer() {
                 );
                 let key = read_key(&OWNER.user, &body, "key", "key_nonce");
                 let data = open_json(&key, &body, "data", "data_nonce");
-                assert!(
-                    data["items"][0] == entry()
-                        && data["folders"][0]["items"][0]["secret_id"] == "second"
-                );
+                assert!(data == expected_payload);
                 share_key = Some(key);
                 json!({"share_id":"new-share"})
             }
@@ -241,6 +266,110 @@ fn share_create_migrates_nested_links_and_saves_only_the_pointer() {
         &["share", "create", "Team"],
     ));
     assert_eq!(output, b"Created share new-share\n");
+    worker.join().unwrap();
+}
+
+#[test]
+fn share_accept_retries_mount_after_server_acceptance_without_duplicating_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let title = wrap(
+        &SHARE_KEY,
+        b"Shared Notes",
+        "share_right_title",
+        "share_right_title_nonce",
+    );
+    let sender = SecretKey::from(OWNER.private);
+    let cipher = SalsaBox::new(&SecretKey::from(READER.private).public_key(), &sender);
+    let (key, nonce) = seal(&cipher, hex::encode(SHARE_KEY).as_bytes());
+    let mut right = json!({
+        "id":"shared","share_right_id":"reader-right","share_right_accepted":null,
+        "share_right_read":true,"share_right_write":false,"share_right_grant":false,
+        "share_right_key_type":"asymmetric","share_right_key":key,"share_right_key_nonce":nonce,
+        "share_right_title":title["share_right_title"],"share_right_title_nonce":title["share_right_title_nonce"],
+        "share_right_create_user_public_key":hex::encode(sender.public_key().as_bytes())
+    });
+    let mut store = json!({});
+    let mut saves = 0;
+    let (url, worker) = mock_server(8 + 7 + 4, move |line, headers, body| {
+        if line == LOGIN {
+            return (200, READER.login(&body));
+        }
+        let body = READER.request(headers, &body);
+        let reply = match line {
+            SHARES => json!({"shares":[right]}),
+            STORES => stores(),
+            STORE => READER.store(&store),
+            "POST /server/share/right/accept/ HTTP/1.1" => {
+                assert!(right["share_right_accepted"].is_null());
+                assert!(body["share_right_id"] == "reader-right");
+                assert!(body["key_type"] == "symmetric");
+                assert!(read_key(&READER.user, &body, "key", "key_nonce") == SHARE_KEY);
+                right["share_right_accepted"] = json!(true);
+                right["share_right_key_type"] = body["key_type"].clone();
+                right["share_right_key"] = body["key"].clone();
+                right["share_right_key_nonce"] = body["key_nonce"].clone();
+                json!({})
+            }
+            SAVE => {
+                saves += 1;
+                if saves == 1 {
+                    return (503, json!({}));
+                }
+                assert!(saves == 2 && body["datastore_id"] == "store");
+                store = open_json(&READER.store, &body, "data", "data_nonce");
+                assert!(store["folders"].as_array().unwrap().len() == 1);
+                let mount = &store["folders"][0];
+                assert!(mount["name"] == "Shared Notes" && mount["share_id"] == "shared");
+                assert!(mount["share_secret_key"] == hex::encode(SHARE_KEY));
+                json!({})
+            }
+            _ => panic!("unexpected share recovery route"),
+        };
+        response(READER, reply)
+    });
+    let bundle = READER.credentials(&url);
+    let args = ["share", "accept", "reader-right"];
+    let initial = command(dir.path(), &bundle, &args);
+    assert!(!initial.status.success());
+    assert!(
+        String::from_utf8_lossy(&initial.stderr).contains("datastore pointer could not be saved")
+    );
+    success(command(dir.path(), &bundle, &args));
+    success(command(
+        dir.path(),
+        &bundle,
+        &["share", "accept", "reader-right", "--mount", "Other Name"],
+    ));
+    worker.join().unwrap();
+}
+
+#[test]
+fn permanent_delete_refuses_to_write_without_a_link_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, worker) = mock_server(3, move |line, headers, body| {
+        if line == LOGIN {
+            return (200, OWNER.login(&body));
+        }
+        OWNER.request(headers, &body);
+        match line {
+            STORES => response(OWNER, stores()),
+            STORE => response(
+                OWNER,
+                OWNER.store(&json!({"items":[{
+                    "name":"Sample","type":"note","secret_id":"sample","deleted":true,
+                    "link_id":"","id":null
+                }]})),
+            ),
+            _ => panic!("unexpected permanent deletion route"),
+        }
+    });
+    let output = command(
+        dir.path(),
+        &OWNER.credentials(&url),
+        &["delete", "sample", "--permanent"],
+    );
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("link ID is required"));
     worker.join().unwrap();
 }
 
