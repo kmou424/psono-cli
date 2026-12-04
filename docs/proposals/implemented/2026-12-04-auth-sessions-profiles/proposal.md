@@ -44,8 +44,12 @@ Add first-class interactive authentication, encrypted local session persistence,
 
 ## Checklist
 
-- [ ] Wave 1: Add `config` module, profile schema, `--profile` flag, and `server info` / `server healthcheck` commands.
-- [ ] Wave 1: Implement scrypt key derivation (`authkey` and `encrypt_secret` key derivation) and unit tests matching Psono server vectors.
-- [ ] Wave 2: Implement `login`, MFA (`ga-verify`, `yubikey-otp-verify`), `activate-token`, `logout`, `status`, and `whoami`.
-- [ ] Wave 2: Implement secure session storage (OS keyring + explicit encrypted fallback) with zero-secret logging guarantees.
-- [ ] Wave 3: Add mock HTTP integration tests for user login, TOTP MFA, multi-profile precedence, and update `README.md` / `docs/reference/`.
+- [x] Wave 1: Add `config` module, profile schema, `--profile` flag, and `server info` / `server healthcheck` commands.
+- [x] Wave 1: Implement scrypt key derivation (`authkey` and `encrypt_secret` key derivation) and unit tests matching Psono server vectors.
+- [x] Wave 2: Implement `login`, MFA (`ga-verify`, `yubikey-otp-verify`), `activate-token`, `logout`, `status`, and `whoami`.
+- [x] Wave 2: Implement secure session storage (OS keyring + explicit encrypted fallback) with zero-secret logging guarantees.
+- [x] Wave 3: Add mock HTTP integration tests for user login, TOTP MFA, multi-profile precedence, and update `README.md` / `docs/reference/`.
+
+## Result
+
+Shipped in commit `666b4fe`. Implemented named profiles (`src/profiles.rs`), interactive scrypt + NaCl user login with TOTP/YubiKey MFA (`src/auth.rs`), encrypted local session storage (`src/session.rs`), `server info` / `server healthcheck`, and `docs/reference/profiles-and-sessions.md`. Verified with `just fmt-check`, `just lint`, and `cargo test` (27 passed: 20 unit + 7 mock HTTP integration tests). Local session storage uses a pure-Rust encrypted session + `0600` key file rather than a native OS keyring crate to keep cross-compilation zero-C-dependency.
