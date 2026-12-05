@@ -94,6 +94,35 @@ listings. Use HTTPS and protect any credential files. See
 [authentication precedence](docs/reference/cli.md#global-options-and-authentication)
 for credential sources, session selection, and proxy options.
 
+### Encrypted API-key cache
+
+API-key reads use a local encrypted cache with a default TTL of 24 hours.
+The directory index and each cached secret expire independently. Use
+`--no-cache` (or `PSONO_NO_CACHE=1` or `true`) or `--cache-ttl 0` to bypass
+the cache for reads. Set a different TTL with `--cache-ttl`, for example `10m`,
+or `PSONO_CACHE_TTL`.
+
+```sh
+psono-cli sync              # Refresh the index and cached secrets
+psono-cli sync --full       # Fetch all secrets for offline use
+psono-cli --offline get 'Example Account'
+psono-cli cache status
+psono-cli cache clear       # Remove this API key's cache
+psono-cli cache clear --all # Remove all caches without credentials
+```
+
+Offline reads require API key credentials and can return expired data, but
+never contact the server. User sessions do not use the cache. Exports and
+vault changes require a live connection. API-key mutations attempt to
+clear the current key's cache even with caching disabled. If the server
+change succeeds but clearing fails, the CLI reports an error.
+
+The cache stores encrypted entry keys and fetched secret data, not server
+session tokens or session keys. It has no separate encryption key file:
+anyone with a cache copy and both API key credentials can decrypt it.
+Remote revocation does not delete local copies. See the
+[cache reference](docs/reference/cli.md#api-key-cache) for storage and options.
+
 ## Usage
 
 See the [CLI reference](docs/reference/cli.md) for all commands, flags, JSON
@@ -103,6 +132,7 @@ output, and exit codes.
 |---|---|
 | Accounts and settings | `login`, `logout`, `status`, `whoami`, `config`, `server` |
 | Read vault entries | `list`, `search`, `tree`, `get`, `bearer`, `totp` |
+| Manage the API-key cache | `sync`, `cache status`, `cache clear` |
 | Manage the vault | `create`, `edit`, `move`, `delete`, `restore`, `folder`, `share`, `api-key` |
 | Automate and migrate | `generate`, `run`, `export`, `import`, `completions` |
 

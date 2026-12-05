@@ -890,7 +890,7 @@ fn api_key_bundle_works_on_stdin_and_supports_binding_and_revocation() {
         &owner,
         &["api-key", "delete", "created-key"],
     ));
-    let rejected = command(dir.path(), &bundle, &["list"]);
+    let rejected = command(dir.path(), &bundle, &["--no-cache", "list"]);
     assert!(!rejected.status.success() && rejected.stdout.is_empty());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("403"));
     worker.join().unwrap();

@@ -35,10 +35,15 @@ fn cli(dir: &Path) -> Command {
         "PSONO_API_KEY_SECRET_KEY",
         "PSONO_SERVER_URL",
         "PSONO_PROFILE",
+        "PSONO_NO_CACHE",
+        "PSONO_CACHE_TTL",
     ] {
         command.env_remove(name);
     }
-    command.env("PSONO_CONFIG_DIR", dir).arg("--no-proxy");
+    command
+        .env("PSONO_CONFIG_DIR", dir)
+        .env("PSONO_CACHE_DIR", dir.join("cache"))
+        .arg("--no-proxy");
     command
 }
 
@@ -355,6 +360,9 @@ fn login_with_totp_saves_session_for_vault_and_logout() {
     assert!(!String::from_utf8_lossy(&login.stderr).contains(TOKEN));
     assert!(!String::from_utf8_lossy(&login.stdout).contains(TOKEN));
     success(login);
+    assert!(!dir.join("cache").exists());
+    let unrelated_cache_path = dir.join("cache");
+    std::fs::write(&unrelated_cache_path, b"not a cache directory").unwrap();
     let path = dir.join("sessions/work.session");
     let key = dir.join("sessions/work.key");
     for file in [&path, &key] {
@@ -378,6 +386,17 @@ fn login_with_totp_saves_session_for_vault_and_logout() {
         .env("PSONO_SERVER_URL", &url);
     let api_status = json_output(run(stateless, &["status", "--json"], None));
     assert_eq!(api_status["auth_mode"], "api_key");
+    for args in [
+        &["sync"][..],
+        &["cache", "status"],
+        &["cache", "clear"],
+        &["--offline", "list"],
+    ] {
+        let output = run(cli(dir), args, None);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("require"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("API key credentials"));
+    }
 
     for command in ["status", "whoami"] {
         let status = json_output(run(cli(dir), &[command, "--json"], None));
@@ -403,6 +422,7 @@ fn login_with_totp_saves_session_for_vault_and_logout() {
     let status = json_output(run(cli(dir), &["status", "--json"], None));
     assert_eq!(status["auth_mode"], "none");
     assert_eq!(status["active"], false);
+    assert!(std::fs::read(&unrelated_cache_path).unwrap() == b"not a cache directory");
     worker.join().unwrap();
 }
 

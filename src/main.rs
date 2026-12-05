@@ -1,6 +1,7 @@
 mod api_key;
 mod auth;
 mod automation;
+mod cache;
 mod cli;
 mod client;
 mod config;
@@ -10,6 +11,7 @@ mod entry;
 mod error;
 mod generate;
 mod profiles;
+mod read_vault;
 mod session;
 mod share;
 mod totp;

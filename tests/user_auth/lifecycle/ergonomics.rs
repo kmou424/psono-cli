@@ -135,6 +135,7 @@ fn run_injects_environment_and_mappings_and_returns_child_exit_code() {
     let output = run(
         process,
         &[
+            "--no-cache",
             "run",
             "--env-secret",
             "Variables",

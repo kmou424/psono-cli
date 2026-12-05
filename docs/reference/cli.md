@@ -8,7 +8,7 @@ values. `-h`/`--help` displays help, `help` accepts a subcommand path, and
 
 The global options are `--profile`, `--server-url`, `--no-proxy`,
 `--credentials-stdin`, `--api-key-id`, `--api-key-private-key`, and
-`--api-key-secret-key`.
+`--api-key-secret-key`, plus the [cache options](#api-key-cache).
 
 Vault commands use API key authentication when any API key input is present;
 incomplete or invalid credentials do not fall back to a saved session.
@@ -47,6 +47,49 @@ A target selects a secret ID or an unambiguous, case-insensitive name. Besides
 `password` and `json`, field selectors are `username`, `url`, `notes`, `totp`
 (raw value), `public_key`, `private_key`, and `env:<KEY>` (case-sensitive).
 Passkey reads expose metadata only. Treat decrypted output as sensitive.
+
+## API-key cache
+
+`list`, `search`, `tree`, `get`, `bearer`, `totp`, and `run` with secret
+injection use the cache in API-key mode. A full hit makes no HTTP requests.
+Index refreshes retain cached secrets whose ID and entry type still match.
+Missing targets get one live index refresh before the command reports that
+they do not exist. `run` resolves all targets against the same index
+before fetching secrets. Account-session commands do not access this cache.
+
+- `--cache-ttl <DURATION>` or `PSONO_CACHE_TTL` controls the lifetime of the
+  index and each secret, measured from the time each was fetched. The
+  default is `24h`. Use a whole number of seconds or a whole number
+  followed by `s`, `m`, `h`, or `d`. In online mode, a timestamp more
+  than 60 seconds ahead of the local clock is treated as expired.
+- `--no-cache`, `PSONO_NO_CACHE=1` or `true`, or a TTL of zero disables
+  automatic cached reads and population. Explicit cache commands still
+  operate, and vault mutations still attempt to invalidate the current
+  key's cache. A failed invalidation is reported even if the server
+  mutation succeeded.
+- `--offline` requires API key credentials and uses only cached data,
+  ignoring expiry. It errors if the requested index, entry, or secret is
+  missing or the cache cannot be decrypted. It cannot be used with
+  disabled caching, `sync`, exports, vault mutations, or other live
+  commands.
+- `sync [--full] [--json]` refreshes the index, prunes deleted secrets,
+  and re-fetches retained secrets. `--full` fetches every indexed secret.
+- `cache status [--json]` shows cache metadata without contacting the server.
+  An invalid or undecryptable cache, including a file larger than 64 MiB,
+  produces an error; an online read or `sync` can rebuild it.
+- `cache clear [--all]` removes the current key's cache file or, with
+  `--all`, all psono-cli cache files without requiring credentials.
+  `--all` recognizes only cache and lock names with a 32-character
+  lowercase hexadecimal stem. Lock files remain so concurrent readers
+  and writers keep using the same lock.
+
+Set `PSONO_CACHE_DIR` to change the cache directory. By default it is
+`psono-cli` in the platform user cache directory (`$XDG_CACHE_HOME` or
+`~/.cache` on Linux, `~/Library/Caches` on macOS). Files are scoped by
+canonical server URL and API key ID; the two key credentials are needed
+to decrypt each file. On Unix, the directory and files must be private to
+the owner. Do not put copies of the cache and its credentials together in
+backups.
 
 ## Change entries and folders
 
@@ -158,6 +201,8 @@ import summaries emit JSON without a `--json` flag.
 |---|---|
 | `list`, `search` | Array of entries: `name`, `secret_id`, `type`, `path`, `urlfilter`, optional `metadata`. |
 | `tree` | Array of nodes: `name`, `path`, `share`, `item_count`, `children`. |
+| `sync` | Object with `entries`, `secrets_cached`, `full`, `synced_at` (RFC 3339), and `elapsed_ms`. |
+| `cache status` | Object with `exists`, `path`, `size_bytes`, `synced_at` (RFC 3339 or `null`), `entries`, `secrets_cached`, `ttl_seconds`, and `fresh`. |
 | `create`, `edit` | Object with `secret_id`. |
 | `share list` | Array of share-right objects. |
 | `api-key list`, `api-key secret list` | Arrays of keys and bindings, respectively. |

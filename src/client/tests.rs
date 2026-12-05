@@ -35,6 +35,7 @@ fn signed_login_to_shared_secret() {
         "--api-key-secret-key",
         &api_key_hex,
         "--no-proxy",
+        "--no-cache",
         "get",
         "shared account",
     ])

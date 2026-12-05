@@ -77,9 +77,9 @@ fn walks_nested_folders_and_shares_without_listing_deleted_entries() {
             }),
             _ => panic!("unexpected share"),
         };
-        Ok(serde_json::from_value(tree).unwrap())
+        Ok(serde_json::from_value::<Tree>(tree).unwrap())
     })
-    .collect(tree)
+    .collect(&tree)
     .unwrap();
     assert_eq!(seen, ["first", "second"]);
     assert_eq!(entries.len(), 2);
@@ -107,7 +107,7 @@ fn detects_share_cycles() {
         }))
         .unwrap()
     }
-    let result = Walker::new(|_: &str, _: &Key| Ok(recursive_tree())).collect(recursive_tree());
+    let result = Walker::new(|_: &str, _: &Key| Ok(recursive_tree())).collect(&recursive_tree());
     assert!(matches!(result, Err(Error::ShareCycle)));
 }
 
@@ -119,8 +119,8 @@ fn exact_id_takes_precedence_and_ambiguous_names_show_candidate_ids() {
         {"name": "a", "secret_id": "c", "secret_key": "private"}
     ]}))
     .unwrap();
-    let entries = Walker::new(|_: &str, _: &Key| unreachable!())
-        .collect(tree)
+    let entries = Walker::new(|_: &str, _: &Key| -> Result<Tree, Error> { unreachable!() })
+        .collect(&tree)
         .unwrap();
     assert_eq!(resolve(&entries, "a").unwrap().secret_id, "a");
     assert_eq!(resolve(&entries, "A").unwrap().secret_id, "c");

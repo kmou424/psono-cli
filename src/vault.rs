@@ -786,15 +786,22 @@ impl<'a> Vault<'a> {
         Ok(self.save(parent.owner)?)
     }
 
-    pub fn view(&self, prefix: Option<&str>, depth: Option<usize>) -> Vec<View> {
-        let root = self.view_node("/".to_owned(), String::new(), false, &[Location::default()]);
-        let prefix = prefix.unwrap_or_default().trim_matches('/');
-        let mut roots = Vec::new();
-        root.select(prefix, depth.unwrap_or(usize::MAX), &mut roots);
-        roots
+    pub fn entries(&self) -> Result<Vec<datastore::Entry>, Error> {
+        datastore::Walker::new(|id: &str, key: &Key| {
+            self.share_owner(id)
+                .filter(|&owner| self.containers[owner].key == *key)
+                .map(|owner| &self.containers[owner].tree)
+                .ok_or(Error::Invalid("share data"))
+        })
+        .collect(&self.containers[0].tree)
     }
 
-    fn view_node(&self, name: String, path: String, share: bool, locations: &[Location]) -> View {
+    pub fn view(&self, prefix: Option<&str>, depth: Option<usize>) -> Vec<Node> {
+        let root = self.view_node("/".to_owned(), String::new(), false, &[Location::default()]);
+        Node::filter(vec![root], prefix, depth)
+    }
+
+    fn view_node(&self, name: String, path: String, share: bool, locations: &[Location]) -> Node {
         let mut children = Vec::new();
         let mut item_count = 0;
         for location in locations {
@@ -827,7 +834,7 @@ impl<'a> Vault<'a> {
                 children.push(child);
             }
         }
-        View {
+        Node {
             name,
             path,
             share,
@@ -933,16 +940,28 @@ fn uuid() -> anyhow::Result<String> {
     ))
 }
 
-#[derive(Serialize)]
-pub struct View {
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Node {
     name: String,
     path: String,
     share: bool,
     item_count: usize,
-    children: Vec<View>,
+    children: Vec<Node>,
 }
 
-impl View {
+impl Node {
+    pub fn filter(nodes: Vec<Self>, prefix: Option<&str>, depth: Option<usize>) -> Vec<Self> {
+        if prefix.is_none() && depth.is_none() {
+            return nodes;
+        }
+        let prefix = prefix.unwrap_or_default().trim_matches('/');
+        let mut roots = Vec::new();
+        for node in nodes {
+            node.select(prefix, depth.unwrap_or(usize::MAX), &mut roots);
+        }
+        roots
+    }
+
     fn select(mut self, prefix: &str, depth: usize, roots: &mut Vec<Self>) {
         if self.path.starts_with(prefix) {
             self.limit(depth);

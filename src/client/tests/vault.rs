@@ -274,6 +274,7 @@ impl Server {
                 "--api-key-secret-key",
                 &key,
                 "--no-proxy",
+                "--no-cache",
             ]
             .into_iter()
             .chain(args.iter().copied()),

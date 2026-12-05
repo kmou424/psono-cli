@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     env,
     ffi::{OsStr, OsString},
     fs::Metadata,
@@ -12,9 +12,8 @@ use anyhow::{Context, ensure};
 use clap::Args;
 
 use crate::{
-    client::Client,
-    datastore,
     entry::{self, Field},
+    read_vault::ReadVault,
 };
 
 #[derive(Args)]
@@ -125,7 +124,7 @@ impl Run {
         !self.env_secret.is_empty() || !self.mappings.is_empty()
     }
 
-    pub fn execute(self, client: Option<&Client>) -> anyhow::Result<()> {
+    pub fn prepare(self, vault: Option<&mut ReadVault<'_>>) -> anyhow::Result<Command> {
         let program = if self.needs_vault() {
             resolve_program(&self.command[0])?
         } else {
@@ -133,37 +132,44 @@ impl Run {
         };
         let mut command = Command::new(program);
         command.args(&self.command[1..]);
-        if let Some(client) = client {
-            let entries = client.entries()?;
+        if let Some(vault) = vault {
+            let targets: Vec<_> = self
+                .env_secret
+                .iter()
+                .map(String::as_str)
+                .chain(self.mappings.iter().map(|mapping| mapping.target.as_str()))
+                .collect();
+            let entries = vault.resolve_all(&targets)?;
+            let mut entries = entries.iter();
             let mut cache = HashMap::new();
-            for target in self.env_secret {
-                let entry = datastore::resolve(&entries, &target)?;
+            for entry in entries.by_ref().take(self.env_secret.len()) {
                 ensure!(
                     entry.kind == "environment_variables",
                     "--env-secret requires an environment_variables entry"
                 );
-                if !cache.contains_key(&entry.secret_id) {
-                    cache.insert(&entry.secret_id, client.secret(entry)?);
+                let identity = (entry.secret_id.as_str(), entry.kind.as_str());
+                if let Entry::Vacant(slot) = cache.entry(identity) {
+                    slot.insert(vault.secret(entry)?);
                 }
-                for (key, value) in entry::env_pairs(&cache[&entry.secret_id])? {
+                for (key, value) in entry::env_pairs(&cache[&identity])? {
                     inject(&mut command, key, value)?;
                 }
             }
-            for mapping in self.mappings {
-                let entry = datastore::resolve(&entries, &mapping.target)?;
-                if !cache.contains_key(&entry.secret_id) {
-                    cache.insert(&entry.secret_id, client.secret(entry)?);
+            for (mapping, entry) in self.mappings.into_iter().zip(entries) {
+                let identity = (entry.secret_id.as_str(), entry.kind.as_str());
+                if let Entry::Vacant(slot) = cache.entry(identity) {
+                    slot.insert(vault.secret(entry)?);
                 }
-                let value = entry::field(&cache[&entry.secret_id], mapping.field)?;
+                let value = entry::field(&cache[&identity], mapping.field)?;
                 inject(&mut command, &mapping.variable, value)?;
             }
         }
-        execute(command)
+        Ok(command)
     }
 }
 
 #[cfg(unix)]
-fn execute(mut command: Command) -> anyhow::Result<()> {
+pub fn execute(mut command: Command) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
 
     // Replacing the process preserves the child's actual signal termination.
@@ -171,7 +177,7 @@ fn execute(mut command: Command) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn execute(mut command: Command) -> anyhow::Result<()> {
+pub fn execute(mut command: Command) -> anyhow::Result<()> {
     let status = command
         .status()
         .context("could not execute child command")?;

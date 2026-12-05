@@ -2,6 +2,7 @@ use std::{
     env,
     io::{self, Read, Write},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, ensure};
@@ -11,13 +12,14 @@ use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use crate::{
-    api_key, auth, automation,
+    api_key, auth, automation, cache,
     client::{Client, http_client},
     config, datastore,
     entry::{self, Field, Kind, Patch},
     error::Error,
     generate,
     profiles::{self, ProfileConfig, Profiles},
+    read_vault::ReadVault,
     session::{Session, Store},
     share,
     totp::Totp,
@@ -42,6 +44,15 @@ pub struct Cli {
     no_proxy: bool,
     #[arg(long, global = true, env = "PSONO_PROFILE")]
     profile: Option<String>,
+    /// Bypass the API-key read cache (also PSONO_NO_CACHE=1 or true).
+    #[arg(long, global = true)]
+    no_cache: bool,
+    /// Cache lifetime in seconds, or with suffix s, m, h, or d. Zero disables caching.
+    #[arg(long, global = true, env = "PSONO_CACHE_TTL", value_name = "DURATION", default_value = "24h", allow_hyphen_values = true, value_parser = cache::duration)]
+    cache_ttl: Duration,
+    /// Read the API-key cache without connecting, even if it is expired.
+    #[arg(long, global = true)]
+    offline: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -86,6 +97,17 @@ enum Command {
     Completions { shell: Shell },
     /// Launch a command with selected vault secrets in its environment.
     Run(automation::Run),
+    /// Refresh the API-key cache and its previously cached secrets.
+    Sync {
+        /// Fetch every secret, not just previously cached secrets.
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or clear the encrypted API-key cache.
+    #[command(subcommand)]
+    Cache(CacheCommand),
     /// Export decrypted entries as plaintext JSON.
     Export {
         #[arg(long, value_enum)]
@@ -207,6 +229,21 @@ enum FolderCommand {
 }
 
 #[derive(Subcommand)]
+enum CacheCommand {
+    /// Show the API key's local cache status.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the API key's local cache.
+    Clear {
+        /// Remove all caches without requiring credentials.
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ConfigCommand {
     Show {
         #[arg(long)]
@@ -260,6 +297,23 @@ impl Cli {
             profile: self.profile.as_deref(),
         };
         let stateless = auth.inputs.has_api_key(auth.credentials_stdin);
+        let no_cache = self.no_cache || cache::no_cache();
+        if self.offline {
+            ensure!(
+                !no_cache,
+                "--offline cannot be combined with --no-cache or PSONO_NO_CACHE"
+            );
+            ensure!(
+                !self.cache_ttl.is_zero(),
+                "--offline cannot be combined with a zero cache TTL"
+            );
+            ensure!(
+                self.command.is_cached_read()
+                    || matches!(self.command, Command::Cache(CacheCommand::Status { .. })),
+                "--offline is only supported for cached vault reads and cache status"
+            );
+            ensure!(stateless, "--offline requires API key credentials");
+        }
         match self.command {
             Command::Generate(options) => {
                 for _ in 0..options.count {
@@ -277,7 +331,60 @@ impl Cli {
                 out.write_all(&script)?;
             }
             Command::Run(command) if !command.needs_vault() => {
-                command.execute(None)?;
+                automation::execute(command.prepare(None)?)?;
+            }
+            Command::Sync { full, json } => {
+                ensure!(stateless, "sync requires API key credentials");
+                let config = auth.api_key()?;
+                let started = Instant::now();
+                let store = cache::Store::new(&config)?;
+                let mut vault = ReadVault::cached(&config, &store, self.cache_ttl, false)?;
+                let snapshot = vault.sync(full)?;
+                let summary = SyncSummary {
+                    entries: snapshot.entry_count(),
+                    secrets_cached: snapshot.secrets.len(),
+                    full,
+                    synced_at: snapshot.synced_at,
+                    elapsed_ms: started.elapsed().as_millis(),
+                };
+                drop(vault);
+                summary.write(&mut out, json)?;
+            }
+            Command::Cache(CacheCommand::Clear { all: true }) => {
+                let removed = cache::Store::clear_all()?;
+                writeln!(out, "Removed {removed} cache file(s).")?;
+            }
+            Command::Cache(command) => {
+                ensure!(
+                    stateless,
+                    "cache status and cache clear require API key credentials (or use cache clear --all)"
+                );
+                let config = auth.api_key()?;
+                let store = cache::Store::new(&config)?;
+                let key = cache::derive_key(&config)?;
+                match command {
+                    CacheCommand::Status { json } => {
+                        let stored = match store.lock(false)? {
+                            Some(file) => file.load(&config, &key, false)?,
+                            None => None,
+                        };
+                        CacheStatus::new(store.path(), self.cache_ttl, stored)
+                            .write(&mut out, json)?;
+                    }
+                    CacheCommand::Clear { all: false } => {
+                        let removed = store.clear()?;
+                        writeln!(
+                            out,
+                            "{}",
+                            if removed {
+                                "Cache cleared."
+                            } else {
+                                "No cache to clear."
+                            }
+                        )?;
+                    }
+                    CacheCommand::Clear { all: true } => unreachable!(),
+                }
             }
             Command::Config(command) => command.run(auth.profile, &mut out)?,
             Command::Server(command) => command.run(&auth, &mut out)?,
@@ -376,6 +483,21 @@ impl Cli {
                     write_status(&mut out, &status, json)?;
                 }
             }
+            command if command.is_cached_read() => {
+                if stateless {
+                    let config = auth.api_key()?;
+                    if no_cache || self.cache_ttl.is_zero() {
+                        command.run_read(ReadVault::live(Client::login(&config)?), &mut out)?;
+                    } else {
+                        let store = cache::Store::new(&config)?;
+                        let vault =
+                            ReadVault::cached(&config, &store, self.cache_ttl, self.offline)?;
+                        command.run_read(vault, &mut out)?;
+                    }
+                } else {
+                    command.run_read(ReadVault::live(auth.session_client()?), &mut out)?;
+                }
+            }
             command => {
                 if let Command::Create { patch, .. } | Command::Edit { patch, .. } = &command {
                     ensure!(
@@ -384,12 +506,27 @@ impl Cli {
                         "--credentials-stdin and --from-json - cannot share stdin"
                     );
                 }
-                let client = if stateless {
-                    Client::login(auth.api_key()?)?
+                if stateless {
+                    let config = auth.api_key()?;
+                    let client = Client::login(&config)?;
+                    let mutates = command.mutates_vault();
+                    let result = command.run_live(&client, &mut out);
+                    // A partial write or an output error can still leave the vault changed.
+                    if mutates
+                        && let Err(error) =
+                            cache::Store::new(&config).and_then(|store| store.clear())
+                    {
+                        if result.is_ok() {
+                            return Err(error.context(
+                                "vault mutation succeeded, but could not invalidate API key cache",
+                            ));
+                        }
+                        eprintln!("Warning: could not invalidate API key cache: {error}");
+                    }
+                    result?;
                 } else {
-                    auth.session_client()?
-                };
-                command.run_vault(&client, &mut out)?;
+                    command.run_live(&auth.session_client()?, &mut out)?;
+                }
             }
         }
         out.flush()?;
@@ -611,38 +748,159 @@ fn write_status(mut out: impl Write, status: &Status<'_>, json: bool) -> anyhow:
     Ok(())
 }
 
+#[derive(Serialize)]
+struct SyncSummary {
+    entries: usize,
+    secrets_cached: usize,
+    full: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    synced_at: OffsetDateTime,
+    elapsed_ms: u128,
+}
+
+impl SyncSummary {
+    fn write(&self, mut out: impl Write, json: bool) -> anyhow::Result<()> {
+        if json {
+            return write_json(out, self);
+        }
+        writeln!(
+            out,
+            "Entries: {}\nSecrets cached: {}\nFull: {}\nSynced at: {}\nElapsed: {} ms",
+            self.entries,
+            self.secrets_cached,
+            self.full,
+            self.synced_at
+                .format(&time::format_description::well_known::Rfc3339)?,
+            self.elapsed_ms
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct CacheStatus<'a> {
+    exists: bool,
+    path: &'a std::path::Path,
+    size_bytes: u64,
+    #[serde(with = "time::serde::rfc3339::option")]
+    synced_at: Option<OffsetDateTime>,
+    entries: usize,
+    secrets_cached: usize,
+    ttl_seconds: u64,
+    fresh: bool,
+}
+
+impl<'a> CacheStatus<'a> {
+    fn new(
+        path: &'a std::path::Path,
+        ttl: Duration,
+        stored: Option<(cache::Snapshot, u64)>,
+    ) -> Self {
+        let snapshot = stored.as_ref().map(|(snapshot, _)| snapshot);
+        let synced_at = snapshot.map(|snapshot| snapshot.synced_at);
+        Self {
+            exists: stored.is_some(),
+            path,
+            size_bytes: stored.as_ref().map_or(0, |(_, size)| *size),
+            synced_at,
+            entries: snapshot.map_or(0, cache::Snapshot::entry_count),
+            secrets_cached: snapshot.map_or(0, |snapshot| snapshot.secrets.len()),
+            ttl_seconds: ttl.as_secs(),
+            fresh: synced_at.is_some_and(|at| cache::fresh(at, OffsetDateTime::now_utc(), ttl)),
+        }
+    }
+
+    fn write(&self, mut out: impl Write, json: bool) -> anyhow::Result<()> {
+        if json {
+            return write_json(out, self);
+        }
+        let synced_at = self
+            .synced_at
+            .map(|at| at.format(&time::format_description::well_known::Rfc3339))
+            .transpose()?;
+        writeln!(
+            out,
+            "Exists: {}\nPath: {}\nSize: {} bytes\nSynced at: {}\nEntries: {}\nSecrets cached: {}\nTTL: {} seconds\nFresh: {}",
+            self.exists,
+            self.path.to_string_lossy().escape_debug(),
+            self.size_bytes,
+            synced_at.as_deref().unwrap_or("-"),
+            self.entries,
+            self.secrets_cached,
+            self.ttl_seconds,
+            self.fresh
+        )?;
+        Ok(())
+    }
+}
+
 impl Command {
-    fn run_vault(self, client: &Client, mut out: impl Write) -> anyhow::Result<()> {
+    fn is_cached_read(&self) -> bool {
+        matches!(
+            self,
+            Self::List { .. }
+                | Self::Search { .. }
+                | Self::Tree { .. }
+                | Self::Get { .. }
+                | Self::Bearer { .. }
+                | Self::Totp { .. }
+                | Self::Run(_)
+        )
+    }
+
+    fn mutates_vault(&self) -> bool {
+        match self {
+            Self::Create { .. }
+            | Self::Edit { .. }
+            | Self::Move { .. }
+            | Self::Delete { .. }
+            | Self::Restore { .. }
+            | Self::Folder(_) => true,
+            Self::Import(command) => command.mutates_vault(),
+            Self::Share(command) => !matches!(command, share::Command::List { .. }),
+            Self::ApiKey(command) => !matches!(
+                command,
+                api_key::Command::List { .. }
+                    | api_key::Command::Secret(api_key::SecretCommand::List { .. })
+            ),
+            _ => false,
+        }
+    }
+
+    fn run_read(self, mut vault: ReadVault<'_>, mut out: impl Write) -> anyhow::Result<()> {
         match self {
             Command::List { folder, json } => {
                 let prefix = folder
                     .as_deref()
                     .unwrap_or_default()
                     .trim_start_matches('/');
-                let mut entries: Vec<_> = client
-                    .entries()?
+                let mut entries: Vec<_> = vault
+                    .take_entries()?
                     .into_iter()
                     .filter(|entry| entry.in_folder(prefix))
                     .collect();
                 for entry in &mut entries {
                     if entry.kind == "passkey" {
-                        entry.metadata = client.secret(entry)?;
+                        entry.metadata = vault.secret(entry)?;
                     }
                 }
+                drop(vault);
                 write_entries(&mut out, entries.iter(), json)?;
             }
             Command::Search { query, json } => {
-                let entries = client.entries()?;
                 let query = query.to_lowercase();
-                write_entries(
-                    &mut out,
-                    entries.iter().filter(|entry| entry.matches_query(&query)),
-                    json,
-                )?;
+                let entries: Vec<_> = vault
+                    .take_entries()?
+                    .into_iter()
+                    .filter(|entry| entry.matches_query(&query))
+                    .collect();
+                drop(vault);
+                write_entries(&mut out, entries.iter(), json)?;
             }
             Command::Get { target, field } => {
-                let entries = client.entries()?;
-                let data = client.secret(datastore::resolve(&entries, &target)?)?;
+                let entry = vault.resolve(&target)?;
+                let data = vault.secret(&entry)?;
+                drop(vault);
                 if matches!(field, Field::Json) {
                     write_json(&mut out, &data)?;
                 } else {
@@ -650,32 +908,33 @@ impl Command {
                 }
             }
             Command::Bearer { target } => {
-                let entries = client.entries()?;
-                let data = client.secret(datastore::resolve(&entries, &target)?)?;
+                let entry = vault.resolve(&target)?;
+                let data = vault.secret(&entry)?;
+                drop(vault);
                 writeln!(out, "Bearer {}", entry::field(&data, Field::Password)?)?;
             }
             Command::Totp { target } => {
-                let entries = client.entries()?;
-                let data = client.secret(datastore::resolve(&entries, &target)?)?;
+                let entry = vault.resolve(&target)?;
+                let data = vault.secret(&entry)?;
+                drop(vault);
                 writeln!(
                     out,
                     "{}",
                     Totp::parse(entry::field(&data, Field::Totp)?)?.now()?
                 )?;
             }
-            Command::Run(command) => command.execute(Some(client))?,
-            Command::Export {
-                format: transfer::ExportFormat::PsonoJson,
-                folder,
-                output,
-            } => transfer::export(client, folder.as_deref(), output.as_deref(), &mut out)?,
-            Command::Import(command) => command.run(client, &mut out)?,
+            Command::Run(command) => {
+                let child = command.prepare(Some(&mut vault))?;
+                drop(vault);
+                automation::execute(child)?;
+            }
             Command::Tree {
                 folder,
                 depth,
                 json,
             } => {
-                let roots = Vault::load(client)?.view(folder.as_deref(), depth);
+                let roots = vault.tree(folder.as_deref(), depth)?;
+                drop(vault);
                 if json {
                     write_json(&mut out, &roots)?;
                 } else {
@@ -684,6 +943,19 @@ impl Command {
                     }
                 }
             }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn run_live(self, client: &Client, mut out: impl Write) -> anyhow::Result<()> {
+        match self {
+            Command::Export {
+                format: transfer::ExportFormat::PsonoJson,
+                folder,
+                output,
+            } => transfer::export(client, folder.as_deref(), output.as_deref(), &mut out)?,
+            Command::Import(command) => command.run(client, &mut out)?,
             Command::Create {
                 kind,
                 name,

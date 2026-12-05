@@ -89,7 +89,7 @@ impl Parent<'_> {
 }
 
 impl Client {
-    pub fn login(config: Config) -> Result<Self, Error> {
+    pub fn login(config: &Config) -> Result<Self, Error> {
         let signing_key = crypto::key(&config.api_key_private_key, "API key private key")?;
         let api_key = crypto::key(&config.api_key_secret_key, "API key secret key")?;
         let http = http_client(config.no_proxy)?;
@@ -139,10 +139,14 @@ impl Client {
             (None, None) => None,
             _ => return Err(Error::Invalid("user private key envelope")),
         };
-        Ok(
-            Self::new(http, config.server_url, &token, session_key, user_key)?
-                .with_private_key(private_key),
-        )
+        Ok(Self::new(
+            http,
+            config.server_url.clone(),
+            &token,
+            session_key,
+            user_key,
+        )?
+        .with_private_key(private_key))
     }
 
     pub fn new(

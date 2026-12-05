@@ -44,6 +44,12 @@ pub struct Import {
     skip_duplicates: bool,
 }
 
+impl Import {
+    pub fn mutates_vault(&self) -> bool {
+        !self.dry_run
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Backup {
     #[serde(default)]

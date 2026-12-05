@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    borrow::Borrow,
+    collections::{BTreeMap, HashSet},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -175,7 +178,7 @@ fn is_false(flag: &bool) -> bool {
     !flag
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Entry {
     pub name: String,
     pub secret_id: String,
@@ -235,14 +238,14 @@ impl Client {
 
     pub fn entries(&self) -> Result<Vec<Entry>, Error> {
         let (_, _, tree) = self.default_datastore()?;
-        Walker::new(|id: &str, key: &Key| self.share_tree(id, key)).collect(tree)
+        Walker::new(|id: &str, key: &Key| self.share_tree(id, key)).collect(&tree)
     }
 
     pub fn export_snapshot(&self) -> Result<(Vec<String>, Vec<Entry>), Error> {
         let (_, _, tree) = self.default_datastore()?;
         let mut walker = Walker::new(|id: &str, key: &Key| self.share_tree(id, key));
         walker.folders = Some(Vec::new());
-        walker.walk(tree, "", 0)?;
+        walker.walk(&tree, "", 0)?;
         Ok((walker.folders.unwrap(), walker.entries))
     }
 
@@ -267,15 +270,15 @@ pub fn seal(key: &Key, data: &impl Serialize) -> Result<Encrypted, Error> {
     crypto::encrypt(key, &plaintext)
 }
 
-struct Walker<F> {
+pub(crate) struct Walker<F> {
     fetch_share: F,
     active: HashSet<String>,
     entries: Vec<Entry>,
     folders: Option<Vec<String>>,
 }
 
-impl<F: FnMut(&str, &Key) -> Result<Tree, Error>> Walker<F> {
-    fn new(fetch_share: F) -> Self {
+impl<T: Borrow<Tree>, F: FnMut(&str, &Key) -> Result<T, Error>> Walker<F> {
+    pub(crate) fn new(fetch_share: F) -> Self {
         Self {
             fetch_share,
             active: HashSet::new(),
@@ -284,46 +287,46 @@ impl<F: FnMut(&str, &Key) -> Result<Tree, Error>> Walker<F> {
         }
     }
 
-    fn collect(mut self, tree: Tree) -> Result<Vec<Entry>, Error> {
+    pub(crate) fn collect(mut self, tree: &Tree) -> Result<Vec<Entry>, Error> {
         self.walk(tree, "", 0)?;
         Ok(self.entries)
     }
 
-    fn walk(&mut self, tree: Tree, path: &str, depth: usize) -> Result<(), Error> {
+    fn walk(&mut self, tree: &Tree, path: &str, depth: usize) -> Result<(), Error> {
         if depth > 128 {
             return Err(Error::TreeDepth);
         }
-        for item in tree.items.into_iter().filter(|item| !item.deleted) {
-            if let (Some(secret_id), Some(key)) = (item.secret_id, item.secret_key) {
+        for item in tree.items.iter().filter(|item| !item.deleted) {
+            if let (Some(secret_id), Some(key)) = (&item.secret_id, &item.secret_key) {
                 self.entries.push(Entry {
-                    name: item.name,
-                    secret_id,
-                    kind: item.kind,
+                    name: item.name.clone(),
+                    secret_id: secret_id.clone(),
+                    kind: item.kind.clone(),
                     path: path.to_owned(),
-                    urlfilter: item.urlfilter,
+                    urlfilter: item.urlfilter.clone(),
                     metadata: Data::new(),
-                    key,
+                    key: key.clone(),
                 });
             }
         }
-        for folder in tree.folders.into_iter().filter(|folder| !folder.deleted) {
+        for folder in tree.folders.iter().filter(|folder| !folder.deleted) {
             let next = if path.is_empty() {
-                folder.name
+                folder.name.clone()
             } else {
                 format!("{path}/{}", folder.name)
             };
             if let Some(folders) = &mut self.folders {
                 folders.push(next.clone());
             }
-            self.walk(folder.tree, &next, depth + 1)?;
-            if let (Some(id), Some(key)) = (folder.share_id, folder.share_secret_key) {
+            self.walk(&folder.tree, &next, depth + 1)?;
+            if let (Some(id), Some(key)) = (&folder.share_id, &folder.share_secret_key) {
                 if !self.active.insert(id.clone()) {
                     return Err(Error::ShareCycle);
                 }
-                let key = crypto::key(&key, "share secret key")?;
-                let share = (self.fetch_share)(&id, &key)?;
-                self.walk(share, &next, depth + 1)?;
-                self.active.remove(&id);
+                let key = crypto::key(key, "share secret key")?;
+                let share = (self.fetch_share)(id, &key)?;
+                self.walk(share.borrow(), &next, depth + 1)?;
+                self.active.remove(id);
             }
         }
         Ok(())
